@@ -2,7 +2,7 @@ import { watch } from '@common/utils/vueTools'
 import { playKtvMusic, stop } from '@renderer/core/player'
 import { setKtvVocalMode, resetKtvVocalMode, setPitchShifter, startMic, stopMic, setMicDeviceId, setMicVolume, setMicMuted, setKtvMusicVolume, setKtvReverb, playKtvEffect, getAnalyser, startKtvRecording, stopKtvRecording, setKtvPitchListener, setKtvPitchEnabled, bindKtvStemTracks, setKtvHostAudioActive } from '@renderer/plugins/player'
 import { appSetting } from '@renderer/store/setting'
-import { getLyricInfo, getMusicUrl } from '@renderer/core/music'
+import { getLyricInfo, getMusicUrl, getPicPath } from '@renderer/core/music'
 import { ktv } from '@renderer/store/ktv'
 import { playMusicInfo, isPlay } from '@renderer/store/player/state'
 import { onKtvRequest, onKtvStem, sendKtvResponse, sendKtvEnded, sendKtvAction } from '@renderer/utils/ipc'
@@ -73,6 +73,13 @@ const handleRequest = async(request: LX.Ktv.BridgeRequest) => {
         if (cachedUrl) return { ok: true, data: cachedUrl }
         const url = await getMusicUrl({ musicInfo })
         return { ok: true, data: url }
+      }
+      // 解析歌曲封面地址：部分音源搜索结果不带封面，需要走音源接口获取
+      case 'pic': {
+        const musicInfo = request.params?.musicInfo
+        if (!musicInfo?.id) return { ok: true, data: '' }
+        const url = await getPicPath({ musicInfo }).catch(() => '')
+        return { ok: true, data: url || '' }
       }
       // 气氛音效：在主机侧独立播放，不进入 KTV 混音图
       case 'effect':

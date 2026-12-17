@@ -155,6 +155,7 @@ body::before {
 }
 
 .now__cover {
+  position: relative;
   width: min(100%, 30vh);
   aspect-ratio: 1;
   border-radius: 26px;
@@ -739,30 +740,34 @@ body::before {
   }
 }
 
-/* ---------- 前奏倒计时 ---------- */
+/* ---------- 前奏倒计时（嵌在封面区域，不遮挡歌词与其他信息） ---------- */
 
 .countdown {
-  position: fixed;
+  position: absolute;
   inset: 0;
-  z-index: 18;
+  z-index: 2;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: clamp(6px, 1.2vh, 14px);
+  gap: clamp(4px, 0.8vh, 10px);
+  padding: 8%;
+  border-radius: inherit;
+  background: radial-gradient(circle at 50% 42%, rgba(8, 9, 15, 0.74), rgba(8, 9, 15, 0.48));
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
   pointer-events: none;
-  background: radial-gradient(circle at 50% 46%, rgba(8, 9, 15, 0.66), rgba(8, 9, 15, 0.24) 58%, transparent 78%);
   animation: countdown-fade 0.4s ease;
 }
 
 .countdown__label {
-  font-size: clamp(14px, 1.8vh, 20px);
-  letter-spacing: 6px;
+  font-size: clamp(12px, 1.6vh, 18px);
+  letter-spacing: 5px;
   color: var(--dim);
 }
 
 .countdown__num {
-  font-size: clamp(90px, 20vh, 220px);
+  font-size: clamp(48px, 12vh, 120px);
   line-height: 1;
   font-weight: 800;
   font-variant-numeric: tabular-nums;
@@ -770,12 +775,12 @@ body::before {
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
-  filter: drop-shadow(0 18px 46px rgba(255, 77, 126, 0.45));
+  filter: drop-shadow(0 12px 30px rgba(255, 77, 126, 0.45));
 }
 
 .countdown__hint {
-  font-size: clamp(14px, 1.9vh, 22px);
-  letter-spacing: 3px;
+  font-size: clamp(12px, 1.6vh, 18px);
+  letter-spacing: 2px;
   color: var(--text);
 }
 

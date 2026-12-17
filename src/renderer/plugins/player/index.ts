@@ -611,6 +611,7 @@ const clearKtvStemPlayback = () => {
     ktvVocalAudio.src = ''
   }
   if (audio && isKtvStemUrl(audio.src)) {
+    audio.autoplay = true
     audio.src = ''
     audio.removeAttribute('src')
   }
@@ -626,10 +627,10 @@ export const activateKtvStemPlayback = (stems: KtvStemSources) => {
   const currentTime = audioEl.currentTime || 0
   const hasSource = !!audioEl.src && audioEl.readyState >= 1 && !audioEl.error
   const wasPlaying = !audioEl.paused && !audioEl.ended
-  const prevAutoplay = audioEl.autoplay
   const token = ++ktvStemSwapToken
   bindKtvStemTracks(stems)
   if (!hasSource) {
+    audioEl.autoplay = true
     audioEl.src = stems.instrumental
     return
   }
@@ -639,8 +640,10 @@ export const activateKtvStemPlayback = (stems: KtvStemSources) => {
     try {
       if (currentTime > 0) audioEl.currentTime = currentTime
     } catch {}
-    audioEl.autoplay = prevAutoplay
-    if (wasPlaying) {
+    // 恢复自动播放：之前若因切换被打断可能残留 autoplay=false
+    audioEl.autoplay = true
+    // 加载期间可能已有外部 play()（如切回电脑发声时恢复播放），不能仅依据切换前的 wasPlaying 判断是否需要暂停
+    if (wasPlaying || !audioEl.paused) {
       void audioEl.play().catch(() => {})
     } else {
       audioEl.pause()
@@ -907,7 +910,11 @@ export const setResource = (src: string) => {
   if (ktvStemTracks && !isKtvStemUrl(src)) {
     clearKtvStemPlayback()
   }
-  if (audio) audio.src = src
+  if (!audio) return
+  // 分轨热切换过程中可能暂时把 autoplay 设为 false；重新设置音源时显式恢复并尝试播放，避免切回电脑后无声
+  audio.autoplay = true
+  audio.src = src
+  void audio.play().catch(() => {})
 }
 
 export const setPlay = () => {

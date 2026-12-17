@@ -8,6 +8,8 @@ import * as session from './session'
 import * as recordings from './recordings'
 import * as stems from './stems'
 import * as songs from './songs'
+import { clearLyricDiskCache, removeLyricDiskCache } from './lyric'
+import { clearCoverCache, removeCoverCache } from './covers'
 
 let isRegistered = false
 
@@ -41,6 +43,8 @@ export default () => {
         }
       }
       case 'songsRevision':
+        // 顺带触发缓存文件夹存在性检查：用户在资源管理器手动删除文件夹后同步移除界面列表项
+        songs.getAll()
         return songs.getRevision()
       case 'diagnose':
         return diagnose(getStatus())
@@ -50,6 +54,10 @@ export default () => {
         return session.moveToTop(params.data.queueId)
       case 'queueClear':
         return session.clearQueue()
+      case 'historyRemove':
+        return session.removeHistory(params.data.historyId)
+      case 'historyClear':
+        return session.clearHistory()
       case 'queueAdd': {
         const result = session.addToQueue(params.data.musicInfo, params.data.requestedBy ?? '电脑端')
         if (result.ok) songs.addSong(params.data.musicInfo)
@@ -116,11 +124,27 @@ export default () => {
       case 'cacheSetMax':
         return await stems.setCacheMax(params.data.maxGb)
       case 'cacheClear': {
-        // 歌曲缓存与伴奏缓存一起清空（收藏保留在缓存列表中）
+        // 歌曲缓存、伴奏缓存与歌词/封面缓存一起清空（收藏保留在缓存列表中）
         const result = await stems.clearCache()
+        const lyricBytes = await clearLyricDiskCache()
+        const coverBytes = await clearCoverCache()
         songs.clearCache()
         songs.flush()
-        return { ...result, info: await stems.getCacheInfo() }
+        return {
+          ...result,
+          freedBytes: (result.freedBytes ?? 0) + lyricBytes + coverBytes,
+          info: await stems.getCacheInfo(),
+        }
+      }
+      case 'cacheRemove': {
+        const musicInfo = params.data?.musicInfo
+        if (!musicInfo?.id) return { ok: false, message: '歌曲信息不完整' }
+        await stems.removeCachedByMusicInfo(musicInfo)
+        await removeCoverCache(musicInfo)
+        await removeLyricDiskCache(musicInfo)
+        songs.removeSong(musicInfo.id)
+        songs.flush()
+        return { ok: true, message: `已删除缓存：${musicInfo.name || '未知歌曲'}`, info: await stems.getCacheInfo() }
       }
     }
   })

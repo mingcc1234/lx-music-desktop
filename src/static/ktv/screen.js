@@ -32,6 +32,8 @@
     lastProgressText: '',
     // 歌词字号档位与偏移（秒），由手机或大屏统一调整
     lyric: { font: 1, offset: 0 },
+    // 人声分轨检测到的首次起唱时间（毫秒），用于前奏倒计时精确对齐第一个字
+    firstVocalAt: 0,
     qrData: null,
     qrFetchedAt: 0,
     qrLoading: false,
@@ -58,7 +60,33 @@
     clientId: '',
     audio: null,
     audioQueueId: null,
+    // 当前已加载的播放地址（用于识别同曲下原曲/伴奏切换）
+    audioPlayUrl: '',
     audioPendingSeek: 0,
+    // 正在重新加载音频源（切换原曲/伴奏/换歌），加载完成前避免进度与歌词闪回开头
+    audioReloading: false,
+    // 备用音轨元素（同曲原曲/伴奏提前后台预加载，切换时热切换避免声音停顿）
+    audioAlt: null,
+    audioPreloadTimer: null,
+    // 导唱人声轨（与主音轨叠加，按导唱比例控制音量）
+    guideAudio: null,
+    guideUrl: '',
+    guidePendingSeek: 0,
+    // 当前页面加载的静态资源版本（重连时对比，资源更新后自动刷新页面）
+    assetVersion: '',
+    // K歌升降调（Web Audio 实时变调）
+    pitchSemitones: 0,
+    pitchApplied: 0,
+    audioCtx: null,
+    pitchNode: null,
+    pitchGraphReady: false,
+    pitchGraphPromise: null,
+    pitchWorkletNode: null,
+    pitchFallback: null,
+    pitchActive: false,
+    pitchPending: false,
+    audioSources: typeof WeakMap === 'function' ? new WeakMap() : null,
+    routedAudios: [],
     audioBlocked: false,
     autoplayProbed: false,
     audioSeekGuardAt: 0,
@@ -375,6 +403,24 @@
     }, delay || 1500)
   }
 
+  // 电脑端更新/重启后静态资源版本变化：重连时自动刷新页面加载新资源
+  function checkAssetVersion() {
+    fetch('/ktv/api/health', { cache: 'no-store' }).then(function (res) {
+      return res.json()
+    }).then(function (data) {
+      var version = data && data.version
+      if (!version) return
+      if (!app.assetVersion) {
+        app.assetVersion = version
+        return
+      }
+      if (app.assetVersion !== version) {
+        app.assetVersion = version
+        location.reload()
+      }
+    }).catch(function () {})
+  }
+
   function closeWs() {
     app.wsConnected = false
     if (app.retryTimer) {
@@ -403,6 +449,7 @@
         syncAudio()
       })
       loadInvite()
+      checkAssetVersion()
     }
     ws.onmessage = function (event) {
       var message
@@ -447,16 +494,27 @@
         app.snapshot.vocalMode = (message.data && message.data.mode) || 'original'
         if (message.data && typeof message.data.guideLevel === 'number') app.snapshot.guideLevel = message.data.guideLevel
         renderNow()
+        syncGuideAudio()
         break
       case 'pitch':
         app.snapshot.pitch = Math.round(Number(message.data && message.data.semitones) || 0)
+        setPitchSemitones(app.snapshot.pitch)
         renderNow()
+        break
+      case 'mic':
+        if (message.data) {
+          if (typeof message.data.musicVolume === 'number') app.snapshot.musicVolume = message.data.musicVolume
+          if (typeof message.data.volume === 'number') app.snapshot.micVolume = message.data.volume
+          if (typeof message.data.muted === 'boolean') app.snapshot.micMuted = message.data.muted
+        }
+        syncAudio()
         break
       case 'playback':
         // 模式 B：发声方/播放地址变化（电脑端切换发声渠道、切歌）
         app.snapshot.playbackOwner = message.data && message.data.owner
         app.snapshot.browserClientId = (message.data && message.data.clientId) || ''
         app.snapshot.playUrl = message.data && message.data.playUrl
+        app.snapshot.playVocalUrl = (message.data && message.data.vocalUrl) || ''
         syncAudio()
         break
       case 'action':
@@ -469,6 +527,10 @@
         break
       case 'history':
         app.snapshot.history = message.data
+        break
+      case 'cover':
+        app.snapshot.coverUrl = message.data || ''
+        renderNow()
         break
       case 'notice':
         toast(message.data && message.data.text)
@@ -489,6 +551,12 @@
         app.recording = !!(message.data && message.data.recording)
         renderRecordingIndicator()
         break
+      case 'effect':
+        if (message.data && message.data.kind) {
+          if (message.data.clientId && message.data.clientId !== app.clientId) break
+          if (isActiveBrowserPlayer() && window.LxKtvEffects) window.LxKtvEffects.play(message.data.kind)
+        }
+        break
       case 'stem':
         if (message.data && message.data.stems) {
           app.stems = message.data.stems || {}
@@ -499,6 +567,7 @@
         }
         renderStemProgress()
         renderQueue()
+        refreshFirstVocalOnStemReady()
         break
       case 'score':
         if (message.data) showScore(message.data)
@@ -580,6 +649,7 @@
     app.stem = snapshot.stem || null
     app.stems = snapshot.stems || {}
     mergeStemReady(snapshot.stemReady)
+    setPitchSemitones(Math.round(Number(snapshot.pitch) || 0))
     renderRecordingIndicator()
     renderStemProgress()
     applyLyricSettings()
@@ -638,6 +708,7 @@
   function unlockScreenAudio() {
     hideSoundGate()
     app.audioBlocked = false
+    handlePitchGesture()
     // 在用户手势内立即尝试播放；即使当前没有在播放，这次点击也会解除浏览器自动播放限制
     if (app.token && app.snapshot && isActiveBrowserPlayer()) syncAudio()
   }
@@ -718,7 +789,181 @@
       app.audioSinkId = ''
       try { localStorage.removeItem(SINK_KEY) } catch (e) {}
       audio.setSinkId('').catch(function () {})
+      if (app.audio && app.audio !== audio) app.audio.setSinkId('').catch(function () {})
+      if (app.audioAlt && app.audioAlt !== audio) app.audioAlt.setSinkId('').catch(function () {})
+      if (app.guideAudio && app.guideAudio !== audio) app.guideAudio.setSinkId('').catch(function () {})
       refreshSoundDevices()
+    })
+  }
+
+  function applyAudioSinkToAll() {
+    applyAudioSinkId(app.audio)
+    applyAudioSinkId(app.audioAlt)
+    applyAudioSinkId(app.guideAudio)
+    applyAudioSinkToContext()
+  }
+
+  function applyAudioSinkToContext() {
+    var ctx = app.audioCtx
+    if (!ctx || typeof ctx.setSinkId !== 'function') return
+    try {
+      var promise = ctx.setSinkId(app.audioSinkId || '')
+      if (promise && promise.catch) promise.catch(function () {})
+    } catch (e) {}
+  }
+
+  /* ---------- 升降调（Web Audio 实时变调） ---------- */
+
+  function ensurePitchGraph() {
+    if (app.pitchGraphReady) return Promise.resolve(true)
+    if (app.pitchGraphPromise) return app.pitchGraphPromise
+    var AudioCtx = window.AudioContext || window.webkitAudioContext
+    if (!AudioCtx) return Promise.resolve(false)
+    app.pitchGraphPromise = new Promise(function (resolve) {
+      var ctx
+      try {
+        ctx = new AudioCtx({ latencyHint: 'playback' })
+      } catch (e) {
+        resolve(false)
+        return
+      }
+      app.audioCtx = ctx
+      var useFallback = function () {
+        // AudioWorklet 仅在安全上下文可用（如 localhost/HTTPS）；局域网 HTTP 大屏降级到 ScriptProcessor
+        if (typeof ctx.createScriptProcessor !== 'function' || !window.LxPitchShiftProcessor) {
+          app.pitchGraphPromise = null
+          resolve(false)
+          return
+        }
+        try {
+          var processor = new window.LxPitchShiftProcessor(ctx.sampleRate, 2)
+          var node = ctx.createScriptProcessor(1024, 2, 2)
+          node.onaudioprocess = function (event) {
+            processor.processBlock(event.inputBuffer, event.outputBuffer)
+          }
+          app.pitchFallback = processor
+          app.pitchNode = node
+          node.connect(ctx.destination)
+          app.pitchGraphReady = true
+          applyAudioSinkToContext()
+          resolve(true)
+        } catch (e) {
+          app.pitchGraphPromise = null
+          resolve(false)
+        }
+      }
+      if (ctx.audioWorklet && typeof ctx.audioWorklet.addModule === 'function' && window.AudioWorkletNode) {
+        ctx.audioWorklet.addModule('/ktv/pitch-shifter-worklet.js').then(function () {
+          var node = new window.AudioWorkletNode(ctx, 'phase-vocoder-processor', { outputChannelCount: [2] })
+          app.pitchWorkletNode = node
+          app.pitchNode = node
+          node.connect(ctx.destination)
+          app.pitchGraphReady = true
+          applyAudioSinkToContext()
+          resolve(true)
+        }).catch(function () {
+          useFallback()
+        })
+      } else {
+        useFallback()
+      }
+    })
+    return app.pitchGraphPromise
+  }
+
+  function setPitchNodeFactor(factor) {
+    if (app.pitchWorkletNode) {
+      var param = app.pitchWorkletNode.parameters.get('pitchFactor')
+      if (param) param.value = factor
+    } else if (app.pitchFallback) {
+      app.pitchFallback.setPitchFactor(factor)
+    }
+  }
+
+  function resumePitchContext() {
+    var ctx = app.audioCtx
+    if (!ctx || ctx.state === 'running') return Promise.resolve()
+    try {
+      var promise = ctx.resume()
+      return promise && promise.then ? promise.catch(function () {}) : Promise.resolve()
+    } catch (e) {
+      return Promise.resolve()
+    }
+  }
+
+  // 音频元素接入 Web Audio 图：升降调生效时走变调节点，否则直通输出
+  function routeAudioElement(audio) {
+    var ctx = app.audioCtx
+    if (!audio || !ctx || !app.pitchGraphReady || ctx.state !== 'running') return
+    var source = app.audioSources ? app.audioSources.get(audio) : null
+    if (!source) {
+      try {
+        source = ctx.createMediaElementSource(audio)
+      } catch (e) {
+        return
+      }
+      if (app.audioSources) app.audioSources.set(audio, source)
+    }
+    if (app.routedAudios.indexOf(audio) < 0) app.routedAudios.push(audio)
+    try { source.disconnect() } catch (e) {}
+    try {
+      if (app.pitchActive) source.connect(app.pitchNode)
+      else source.connect(ctx.destination)
+    } catch (e) {}
+  }
+
+  function applyPitchRouting() {
+    var ctx = app.audioCtx
+    if (!ctx || !app.pitchGraphReady || ctx.state !== 'running') return
+    setPitchNodeFactor(app.pitchActive ? Math.pow(2, (app.pitchSemitones || 0) / 12) : 1)
+    routeAudioElement(app.audio)
+    routeAudioElement(app.audioAlt)
+    routeAudioElement(app.guideAudio)
+    for (var i = 0; i < app.routedAudios.length; i++) {
+      routeAudioElement(app.routedAudios[i])
+    }
+    app.pitchPending = false
+  }
+
+  function applyPitch() {
+    app.pitchActive = (app.pitchSemitones || 0) !== 0
+    if (!app.pitchGraphReady && !app.pitchActive) return
+    ensurePitchGraph().then(function (ok) {
+      if (!ok) return
+      resumePitchContext().then(function () {
+        if (app.audioCtx && app.audioCtx.state === 'running') {
+          applyPitchRouting()
+        } else {
+          // 浏览器限制音频上下文启动，等用户点击/按键后再接管（此时继续保持原声播放）
+          app.pitchPending = true
+          if (app.pitchActive) toast('点击大屏任意位置启用升降调')
+        }
+      })
+    })
+  }
+
+  function setPitchSemitones(value) {
+    var next = Math.max(-6, Math.min(6, Math.round(Number(value) || 0)))
+    if (next === app.pitchApplied) {
+      app.pitchSemitones = next
+      app.pitchActive = next !== 0
+      return
+    }
+    app.pitchSemitones = next
+    app.pitchActive = next !== 0
+    app.pitchApplied = next
+    // 仅在本屏发声或音频图已建立时才创建/应用变调，避免桌面发声时无谓占用音频上下文
+    if (isActiveBrowserPlayer() || app.pitchGraphReady) applyPitch()
+  }
+
+  function handlePitchGesture() {
+    if (!app.audioCtx) return
+    if (app.audioCtx.state === 'running') {
+      if (app.pitchPending) applyPitchRouting()
+      return
+    }
+    resumePitchContext().then(function () {
+      applyPitchRouting()
     })
   }
 
@@ -740,7 +985,7 @@
       if (app.audioSinkId && !list.some(function (item) { return item.deviceId === app.audioSinkId })) {
         app.audioSinkId = ''
         try { localStorage.removeItem(SINK_KEY) } catch (e) {}
-        applyAudioSinkId(app.audio)
+        applyAudioSinkToAll()
       }
       updateSoundDeviceSelect()
     }).catch(function () {
@@ -774,11 +1019,11 @@
     reportProgress()
   }
 
-  function ensureAudio() {
-    if (app.audio) return app.audio
+  function createAudioElement() {
     var audio = new Audio()
     audio.preload = 'auto'
     audio.addEventListener('loadedmetadata', function () {
+      if (audio !== app.audio) return
       if (app.audioPendingSeek > 0) {
         var target = app.audioPendingSeek
         app.audioPendingSeek = 0
@@ -786,34 +1031,273 @@
           if (isFinite(audio.duration) && audio.duration > 0) target = Math.min(target, Math.max(0, audio.duration - 0.2))
           audio.currentTime = target
         } catch (e) {}
+        syncGuidePosition(target)
       }
+      app.audioReloading = false
     })
     audio.addEventListener('ended', function () {
+      if (audio !== app.audio) return
       reportProgress({ ended: true })
+      if (app.guideAudio && !app.guideAudio.paused) app.guideAudio.pause()
     })
     audio.addEventListener('play', function () {
+      if (audio !== app.audio) return
       app.audioBlocked = false
     })
     audio.addEventListener('playing', function () {
+      if (audio !== app.audio) return
       app.audioBlocked = false
       hideSoundGate()
       // 开声后立即上报一次，让电脑端尽快把声音交接给大屏
       reportProgress()
+      syncGuideAudio(true)
+      resumePitchContext().then(function () {
+        if (app.pitchPending) applyPitchRouting()
+      })
     })
     audio.addEventListener('pause', function () {
+      if (audio !== app.audio) return
       if (!audio.ended) reportProgress()
+      syncGuideAudio()
+    })
+    audio.addEventListener('waiting', function () {
+      if (audio !== app.audio) return
+      if (app.guideAudio && !app.guideAudio.paused) app.guideAudio.pause()
+    })
+    audio.addEventListener('seeking', function () {
+      if (audio !== app.audio) return
+      syncGuideAudio(true)
+    })
+    audio.addEventListener('seeked', function () {
+      if (audio !== app.audio) return
+      syncGuideAudio(true)
     })
     audio.addEventListener('error', function () {
+      if (audio !== app.audio) return
+      app.audioReloading = false
       if (getPlaybackOwner() !== 'desktop') toast('音频加载失败，请检查网络后重试')
     })
-    app.audio = audio
     applyAudioSinkId(audio)
+    routeAudioElement(audio)
     return audio
+  }
+
+  function ensureAudio() {
+    if (!app.audio) app.audio = createAudioElement()
+    return app.audio
+  }
+
+  // 同曲切换原曲/伴奏时，备用音轨地址：原唱 ↔ 伴奏（伴奏未分轨时不预加载）
+  function getAlternatePlayUrl(snapshot, queueId, playUrl) {
+    if (!queueId) return ''
+    var encoded = encodeURIComponent(queueId)
+    if (playUrl.indexOf('/ktv/audio/') === 0) {
+      var nowPlaying = snapshot.nowPlaying
+      var musicId = nowPlaying && nowPlaying.musicInfo && nowPlaying.musicInfo.id
+      if (!musicId || !app.stemReady[musicId]) return ''
+      return '/ktv/accompaniment/' + encoded
+    }
+    if (playUrl.indexOf('/ktv/accompaniment/') === 0) return '/ktv/audio/' + encoded
+    return ''
+  }
+
+  function clearAltAudio() {
+    if (app.audioPreloadTimer) {
+      clearTimeout(app.audioPreloadTimer)
+      app.audioPreloadTimer = null
+    }
+    var alt = app.audioAlt
+    app.audioAlt = null
+    if (!alt) return
+    alt._url = ''
+    alt._queueId = ''
+    alt.pause()
+    try {
+      alt.removeAttribute('src')
+      alt.load()
+    } catch (e) {}
+  }
+
+  function preloadAltAudio() {
+    var snapshot = app.snapshot || {}
+    var queueId = app.audioQueueId
+    var activeUrl = app.audioPlayUrl
+    if (!queueId || !activeUrl || !isActiveBrowserPlayer() || !app.token) return
+    var altUrl = getAlternatePlayUrl(snapshot, queueId, activeUrl)
+    if (!altUrl) return
+    // 已有对应备用音轨（例如切回原唱后旧元素仍保留原曲）时无需重新加载
+    if (app.audioAlt && app.audioAlt._url === altUrl && app.audioAlt._queueId === queueId) return
+    clearAltAudio()
+    var alt = createAudioElement()
+    alt._url = altUrl
+    alt._queueId = queueId
+    app.audioAlt = alt
+    alt.src = altUrl + '?k=' + encodeURIComponent(app.token)
+    alt.load()
+  }
+
+  function scheduleAltPreload() {
+    if (app.audioPreloadTimer) clearTimeout(app.audioPreloadTimer)
+    app.audioPreloadTimer = setTimeout(function () {
+      app.audioPreloadTimer = null
+      preloadAltAudio()
+    }, 1200)
+  }
+
+  // 备用音轨跟随主音轨进度，保证切换瞬间位置一致
+  function syncAltAudio() {
+    var alt = app.audioAlt
+    var audio = app.audio
+    if (!alt || !audio || !alt._url || alt._queueId !== app.audioQueueId) return
+    if (!isActiveBrowserPlayer()) return
+    if (alt.volume !== audio.volume) alt.volume = audio.volume
+    if (alt.muted !== audio.muted) alt.muted = audio.muted
+    if (audio.paused || audio.ended) return
+    if (alt.readyState < 1) return
+    var target = Number(audio.currentTime) || 0
+    if (Math.abs((Number(alt.currentTime) || 0) - target) > 1.5) {
+      try { alt.currentTime = target } catch (e) {}
+    }
+  }
+
+  // 同曲切换原曲/伴奏：备用音轨已预加载时直接热切换，避免声音停顿
+  function trySwapAudio(newPlayUrl, shouldPlay) {
+    var old = app.audio
+    var alt = app.audioAlt
+    if (!old || !alt || alt._url !== newPlayUrl || alt._queueId !== app.audioQueueId) return false
+    if (alt.readyState < 2) return false
+    var currentTime = Number(old.currentTime) || 0
+    try {
+      if (Math.abs((Number(alt.currentTime) || 0) - currentTime) > 0.08) alt.currentTime = currentTime
+    } catch (e) {
+      return false
+    }
+    alt.volume = old.volume
+    alt.muted = old.muted
+    // 先切换活动引用再启动新音轨、暂停旧音轨，避免旧音轨事件被误当成当前状态上报
+    app.audio = alt
+    app.audioAlt = old
+    app.audioPlayUrl = newPlayUrl
+    app.audioPendingSeek = 0
+    app.audioReloading = false
+    app.audioSeekGuardAt = Date.now()
+    if (shouldPlay) {
+      var promise = alt.play()
+      if (promise && promise.catch) {
+        promise.catch(function (err) {
+          if (isPlayAbortError(err)) return
+          if (!isActiveBrowserPlayer()) return
+          app.audioBlocked = true
+          showSoundGate()
+        })
+      }
+    }
+    old.pause()
+    syncGuideAudio(true)
+    return true
   }
 
   function applyAudioVolume(audio, state) {
     var volume = typeof state.volume === 'number' ? state.volume : 100
-    audio.volume = state.mute ? 0 : Math.max(0, Math.min(1, volume / 100))
+    var snapshot = app.snapshot || {}
+    // K歌伴奏音量独立于全局音量，两路相乘
+    var musicVolume = typeof snapshot.musicVolume === 'number' ? snapshot.musicVolume : 1
+    var target = Math.max(0, Math.min(1, (volume / 100) * Math.max(0, Math.min(1, musicVolume))))
+    audio.volume = state.mute ? 0 : target
+  }
+
+  // 导唱人声轨对齐到主音轨的指定进度
+  function syncGuidePosition(time) {
+    var vocal = app.guideAudio
+    if (!vocal || !app.guideUrl) return
+    app.guidePendingSeek = time
+    try {
+      if (isFinite(vocal.duration) && vocal.duration > 0) {
+        vocal.currentTime = Math.min(time, Math.max(0, vocal.duration - 0.2))
+      }
+    } catch (e) {}
+  }
+
+  function ensureGuideAudio() {
+    if (app.guideAudio) return app.guideAudio
+    var vocal = new Audio()
+    vocal.preload = 'auto'
+    vocal.addEventListener('loadedmetadata', function () {
+      if (app.guidePendingSeek > 0) {
+        var target = app.guidePendingSeek
+        app.guidePendingSeek = 0
+        try {
+          if (isFinite(vocal.duration) && vocal.duration > 0) target = Math.min(target, Math.max(0, vocal.duration - 0.2))
+          vocal.currentTime = target
+        } catch (e) {}
+      }
+    })
+    vocal.addEventListener('playing', function () {
+      var audio = app.audio
+      if (!audio || !app.guideUrl || audio.paused) return
+      if (Math.abs(vocal.currentTime - audio.currentTime) > 0.02) {
+        try { vocal.currentTime = audio.currentTime } catch (e) {}
+      }
+    })
+    app.guideAudio = vocal
+    applyAudioSinkId(vocal)
+    routeAudioElement(vocal)
+    return vocal
+  }
+
+  // 停止并释放导唱人声轨
+  function clearGuideAudio() {
+    app.guidePendingSeek = 0
+    if (!app.guideUrl) return
+    app.guideUrl = ''
+    var vocal = app.guideAudio
+    if (!vocal) return
+    vocal.pause()
+    try {
+      vocal.removeAttribute('src')
+      vocal.load()
+    } catch (e) {}
+  }
+
+  // 导唱模式：主音轨播放伴奏，人声轨按导唱比例叠加并保持进度同步
+  function syncGuideAudio(forceTime) {
+    var snapshot = app.snapshot || {}
+    var audio = app.audio
+    var vocalUrl = snapshot.playVocalUrl || ''
+    if (!audio || !vocalUrl || !isActiveBrowserPlayer()) {
+      clearGuideAudio()
+      return
+    }
+    if (!app.token) return
+    var vocal = ensureGuideAudio()
+    if (app.guideUrl !== vocalUrl) {
+      app.guideUrl = vocalUrl
+      app.guidePendingSeek = Number(audio.currentTime) || Number(app.audioPendingSeek) || 0
+      vocal.src = vocalUrl + '?k=' + encodeURIComponent(app.token)
+      vocal.load()
+    }
+    var guideLevel = typeof snapshot.guideLevel === 'number' ? snapshot.guideLevel : 0.3
+    if (snapshot.vocalMode && snapshot.vocalMode !== 'guide') guideLevel = 0
+    var volume = Math.max(0, Math.min(1, (Number(audio.volume) || 0) * Math.max(0, Math.min(1, guideLevel))))
+    if (vocal.volume !== volume) vocal.volume = volume
+    if (vocal.muted !== audio.muted) vocal.muted = audio.muted
+    if (audio.paused || audio.ended) {
+      if (!vocal.paused) vocal.pause()
+      return
+    }
+    if (isFinite(vocal.duration) && vocal.duration > 0) {
+      var drift = vocal.currentTime - audio.currentTime
+      var threshold = forceTime ? 0.005 : 0.03
+      if (Math.abs(drift) > threshold) {
+        try {
+          vocal.currentTime = Math.max(0, Math.min(vocal.duration - 0.2, audio.currentTime))
+        } catch (e) {}
+      }
+    }
+    if (vocal.paused) {
+      var promise = vocal.play()
+      if (promise && promise.catch) promise.catch(function () {})
+    }
   }
 
   // 把主机的播放状态/进度同步到本屏 <audio>（仅浏览器发声模式生效）
@@ -822,6 +1306,9 @@
     if (!isActiveBrowserPlayer()) {
       if (app.audio && !app.audio.paused) app.audio.pause()
       app.audioQueueId = null
+      app.audioPlayUrl = ''
+      clearAltAudio()
+      clearGuideAudio()
       if (app.audioBlocked) {
         app.audioBlocked = false
         hideSoundGate()
@@ -835,18 +1322,40 @@
     var queueId = (nowPlaying && nowPlaying.queueId) || ''
     if (!playUrl) {
       if (app.audio && !app.audio.paused) app.audio.pause()
+      clearAltAudio()
+      clearGuideAudio()
       return
     }
     if (!app.token) return
     var audio = ensureAudio()
     var state = getState()
     applyAudioVolume(audio, state)
-    // 换歌（或换 token）时重新加载音频
     if (app.audioQueueId !== queueId) {
+      // 换歌：重新加载主音轨
+      clearAltAudio()
       app.audioQueueId = queueId
-      app.audioPendingSeek = Number(state.progress) > 1 ? Number(state.progress) : 0
+      app.audioPlayUrl = playUrl
+      var resumeAt = Number(state.progress) > 1 ? Number(state.progress) : 0
+      app.audioPendingSeek = resumeAt > 0 ? resumeAt : 0
+      app.audioReloading = true
       audio.src = playUrl + '?k=' + encodeURIComponent(app.token)
       audio.load()
+      scheduleAltPreload()
+    } else if (app.audioPlayUrl !== playUrl) {
+      // 同一首歌切换原曲/伴奏：优先热切换已预加载的备用音轨，未就绪时再回退为重新加载
+      if (trySwapAudio(playUrl, state.status === 'playing')) {
+        audio = app.audio
+        applyAudioVolume(audio, state)
+      } else {
+        var currentAt = Number(audio.currentTime) || 0
+        app.audioPlayUrl = playUrl
+        app.audioPendingSeek = currentAt > 0 ? currentAt : 0
+        app.audioReloading = true
+        app.audioSeekGuardAt = Date.now()
+        audio.src = playUrl + '?k=' + encodeURIComponent(app.token)
+        audio.load()
+      }
+      scheduleAltPreload()
     }
     if (state.status === 'playing') {
       if (audio.paused) {
@@ -872,6 +1381,9 @@
         try { audio.currentTime = Math.max(0, Math.min(audio.duration - 0.2, target)) } catch (e) {}
       }
     }
+    syncAltAudio()
+    syncGuideAudio()
+    if (app.pitchActive && !app.pitchGraphReady && !app.pitchGraphPromise) applyPitch()
   }
 
   function handlePlaybackAction(data) {
@@ -926,8 +1438,9 @@
     return { nowPlaying: nowPlaying || null, media: media || null, state: state }
   }
 
-  function setCover(node, media) {
-    var pic = media && media.meta && media.meta.picUrl
+  function setCover(node, media, cachedUrl) {
+    // 优先使用电脑端已缓存的本地封面，没有再回退到音源原始封面地址
+    var pic = cachedUrl || (media && media.meta && media.meta.picUrl)
     if (!pic && media && media.picUrl) pic = media.picUrl
     if (pic) {
       node.style.backgroundImage = 'url("' + String(pic).replace(/"/g, '%22') + '")'
@@ -953,7 +1466,7 @@
     var requester = current.nowPlaying && current.nowPlaying.requestedBy ? current.nowPlaying.requestedBy + ' 点的' : ''
     dom.nowTitle.textContent = title
     dom.nowMeta.textContent = [singer, requester].filter(Boolean).join(' · ') || (media ? '正在演唱' : '手机扫码，点一首歌热热场子')
-    setCover(dom.nowCover, media)
+    setCover(dom.nowCover, media, app.snapshot && app.snapshot.coverUrl)
 
     // 当前声态/升降调标签：让客厅一眼看到正在用伴唱还是导唱
     if (dom.nowTags) {
@@ -1128,10 +1641,12 @@
     app.lyricNodes = []
     app.activeLine = -1
     app.activeWord = -1
+    app.firstVocalAt = 0
     dom.lyrics.innerHTML = ''
     setLyricsEmpty('歌词加载中…')
     api('/lyric?queueId=' + encodeURIComponent(queueId)).then(function (data) {
       if (app.lyricQueueId !== queueId) return
+      app.firstVocalAt = Number(data && data.firstVocalAt) || 0
       app.lyricLines = (data && data.lines) || []
       if (app.lyricLines.length) renderLyricLines()
       else setLyricsEmpty('这首歌暂时没有歌词，跟着旋律唱吧')
@@ -1139,6 +1654,22 @@
       if (app.lyricQueueId !== queueId) return
       setLyricsEmpty(err.message || '歌词加载失败')
     })
+  }
+
+  // 分轨就绪后补取人声起唱时间（歌词加载时可能尚未分轨完成）
+  function refreshFirstVocalOnStemReady() {
+    var nowPlaying = app.snapshot && app.snapshot.nowPlaying
+    if (!nowPlaying || !nowPlaying.queueId) return
+    if (app.lyricQueueId !== nowPlaying.queueId) return
+    if (Number(app.firstVocalAt) > 0) return
+    var musicId = nowPlaying.musicInfo && nowPlaying.musicInfo.id
+    if (!musicId || !app.stemReady[musicId]) return
+    var queueId = nowPlaying.queueId
+    api('/lyric?queueId=' + encodeURIComponent(queueId)).then(function (data) {
+      if (app.lyricQueueId !== queueId) return
+      var at = Number(data && data.firstVocalAt) || 0
+      if (at > 0) app.firstVocalAt = at
+    }).catch(function () {})
   }
 
   function setLyricsEmpty(text) {
@@ -1241,10 +1772,12 @@
       return
     }
     var target
-    if (app.lyricLines.length) target = Number(app.lyricLines[0].start || 0) / 1000
+    var firstVocalAt = Number(app.firstVocalAt) || 0
+    if (firstVocalAt > 0) target = firstVocalAt / 1000
+    else if (app.lyricLines.length) target = Number(app.lyricLines[0].start || 0) / 1000
     else target = COUNTDOWN_FALLBACK
     var remain = target - t
-    if (!isFinite(target) || target <= 0 || remain <= 0.05) {
+    if (!isFinite(target) || target <= 0 || remain <= 0) {
       dom.countdown.hidden = true
       return
     }
@@ -1257,8 +1790,11 @@
   function tick() {
     var t
     if (isLocalAudio()) {
-      // 本屏发声时直接用 <audio> 的真实播放时间，歌词与声音严格同步
-      t = Number(app.audio.currentTime) || 0
+      // 本屏发声时直接用 <audio> 的真实播放时间，歌词与声音严格同步；
+      // 重新加载音频源期间 currentTime 会短暂归零，先用待跳转进度兜底，避免歌词闪回开头
+      t = app.audioReloading && app.audioPendingSeek > 0
+        ? app.audioPendingSeek
+        : (Number(app.audio.currentTime) || 0)
     } else {
       t = app.sync.progress
       if (app.sync.playing) t += (Date.now() - app.sync.at) / 1000
@@ -1316,7 +1852,7 @@
           if (app.audioSinkId) localStorage.setItem(SINK_KEY, app.audioSinkId)
           else localStorage.removeItem(SINK_KEY)
         } catch (e) {}
-        applyAudioSinkId(app.audio)
+        applyAudioSinkToAll()
       })
     }
     window.addEventListener('resize', function () {
@@ -1400,6 +1936,8 @@
     bindEvents()
     window.addEventListener('offline', handleOffline)
     window.addEventListener('online', handleOnline)
+    document.addEventListener('pointerdown', handlePitchGesture)
+    document.addEventListener('touchstart', handlePitchGesture, { passive: true })
     document.addEventListener('visibilitychange', function () {
       if (document.hidden || !app.token) return
       refreshSession()
@@ -1414,6 +1952,10 @@
     setInterval(updateClock, 1000)
     setInterval(loadInvite, INVITE_TTL)
     setInterval(reportProgressBeat, 1000)
+    setInterval(function () {
+      syncAltAudio()
+      syncGuideAudio()
+    }, 250)
     requestAnimationFrame(tick)
 
     app.ticket = getTicketFromUrl()

@@ -18,6 +18,8 @@ interface StoredSong {
   at: number
   // 是否被点歌过（点过）；false 表示仅因收藏而缓存
   ordered: boolean
+  // 是否已有本地缓存文件夹（原曲/伴奏/封面/歌词）；文件夹被手动删除后会从列表移除
+  cached?: boolean
 }
 
 const songs = new Map<string, StoredSong>()
@@ -118,6 +120,7 @@ const ensureLoaded = () => {
           charCount: Number(raw.charCount) > 0 ? Number(raw.charCount) : getCharCount(name),
           at: Number(raw.at) || 0,
           ordered: orderedIds.has(musicInfo.id),
+          cached: raw.cached === true,
         })
       }
       needResave = true
@@ -132,6 +135,7 @@ const ensureLoaded = () => {
           charCount: Number(raw.charCount) > 0 ? Number(raw.charCount) : getCharCount(name),
           at: Number(raw.at) || 0,
           ordered: raw.ordered === true,
+          cached: raw.cached === true,
         })
       }
     }
@@ -169,6 +173,7 @@ const upsertSong = (musicInfo: LX.Music.MusicInfo | undefined | null, ordered: b
     charCount: getCharCount(musicInfo.name),
     at: Date.now(),
     ordered,
+    cached: false,
   })
   // 超出上限时按插入顺序淘汰最早的条目，避免无限增长
   while (songs.size > MAX_SONGS) {
@@ -255,9 +260,90 @@ export const addSong = (musicInfo: LX.Music.MusicInfo | undefined | null) => {
   scheduleSave()
 }
 
+// 标记歌曲已有本地缓存文件夹
+export const markCachedById = (id: string) => {
+  if (!id) return
+  ensureLoaded()
+  ensureFavoritesLoaded()
+  const entry = songs.get(id)
+  if (!entry || entry.cached) return
+  entry.cached = true
+  revision++
+  scheduleSave()
+}
+
+// 清除缓存标记（例如缓存超限自动淘汰），歌曲仍保留在缓存列表中等待重新缓存
+export const unmarkCachedById = (id: string) => {
+  if (!id) return
+  ensureLoaded()
+  ensureFavoritesLoaded()
+  const entry = songs.get(id)
+  if (!entry || !entry.cached) return
+  entry.cached = false
+  revision++
+  scheduleSave()
+}
+
+// 是否有可用的缓存文件（用户手动删空文件夹时视为已删除）
+const hasCacheContentFile = (names: string[]) => names.some(name =>
+  /^(?:原曲|audio|封面)\./i.test(name) ||
+  name == '伴奏.wav' ||
+  name == '人声.wav' ||
+  name == 'instrumental.wav' ||
+  name == 'vocals.wav' ||
+  name == '歌词.json',
+)
+
+// 扫描当前磁盘上实际存在的缓存歌曲文件夹
+const getExistingCacheMusicIds = (): Set<string> => {
+  const ids = new Set<string>()
+  const dataPath = (global as any).lxDataPath
+  if (!dataPath) return ids
+  const cacheDir = path.join(dataPath, 'ktv', 'cache')
+  try {
+    for (const entry of fs.readdirSync(cacheDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name == 'tmp' || entry.name == 'covers' || entry.name == 'lyrics') continue
+      try {
+        const dir = path.join(cacheDir, entry.name)
+        if (!hasCacheContentFile(fs.readdirSync(dir))) continue
+        let metaPath = path.join(dir, '歌曲信息.json')
+        if (!fs.existsSync(metaPath)) metaPath = path.join(dir, 'meta.json')
+        const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'))
+        if (typeof meta?.musicId == 'string' && meta.musicId) ids.add(meta.musicId)
+      } catch {}
+    }
+  } catch {}
+  return ids
+}
+
+// 用户在资源管理器里删除了缓存文件夹后，界面列表同步移除对应歌曲
+const pruneMissingCachedSongs = () => {
+  let hasCached = false
+  for (const entry of songs.values()) {
+    if (entry.cached) {
+      hasCached = true
+      break
+    }
+  }
+  if (!hasCached) return
+  const existingIds = getExistingCacheMusicIds()
+  let changed = false
+  for (const [id, entry] of [...songs]) {
+    if (!entry.cached || existingIds.has(id)) continue
+    songs.delete(id)
+    const favoriteIndex = favorites.findIndex(item => item.id == id)
+    if (favoriteIndex >= 0) favorites.splice(favoriteIndex, 1)
+    changed = true
+  }
+  if (!changed) return
+  revision++
+  scheduleSave()
+}
+
 export const query = (options: { initial?: string, charCount?: number } = {}): LX.Ktv.SongIndexResult => {
   ensureLoaded()
   ensureFavoritesLoaded()
+  pruneMissingCachedSongs()
   const initial = (options.initial ?? '').trim().toUpperCase()
   const charCount = Number(options.charCount) || 0
   const counts: Record<string, number> = {}
@@ -278,6 +364,7 @@ export const query = (options: { initial?: string, charCount?: number } = {}): L
 export const getAll = (): LX.Music.MusicInfo[] => {
   ensureLoaded()
   ensureFavoritesLoaded()
+  pruneMissingCachedSongs()
   return [...songs.values()].sort((a, b) => b.at - a.at).map(entry => entry.musicInfo)
 }
 
@@ -316,6 +403,7 @@ export const findSongById = (id: string): LX.Music.MusicInfo | null => {
 export const getCount = (): number => {
   ensureLoaded()
   ensureFavoritesLoaded()
+  pruneMissingCachedSongs()
   return songs.size
 }
 
@@ -326,6 +414,24 @@ export const getCacheBytes = (): number => {
   } catch {
     return 0
   }
+}
+
+// 从缓存列表移除单首歌曲（同时移除其收藏记录，避免重启或收藏同步后重新出现）
+export const removeSong = (id: string): boolean => {
+  if (!id) return false
+  ensureLoaded()
+  ensureFavoritesLoaded()
+  let changed = false
+  if (songs.delete(id)) changed = true
+  const favoriteIndex = favorites.findIndex(item => item.id == id)
+  if (favoriteIndex >= 0) {
+    favorites.splice(favoriteIndex, 1)
+    changed = true
+  }
+  if (!changed) return false
+  revision++
+  scheduleSave()
+  return true
 }
 
 // 清空歌曲缓存列表，收藏保留并继续留在缓存列表中

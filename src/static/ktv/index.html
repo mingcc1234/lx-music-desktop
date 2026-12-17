@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
     <meta name="theme-color" content="#08090f" />
     <meta name="color-scheme" content="dark" />
+    <meta name="referrer" content="no-referrer" />
     <title>家庭K歌 · 手机点歌</title>
     <link rel="icon" href="data:," />
     <link rel="stylesheet" href="./style.css" />
@@ -153,9 +154,10 @@
       <section id="panel-history" class="panel" role="tabpanel" aria-label="已唱历史" hidden>
         <div class="list-head">
           <span class="list-head__title">已唱历史</span>
-          <span class="list-head__count">最近 20 首</span>
+          <span class="list-head__count" id="history-count">0 首</span>
+          <button id="btn-clear-history" class="chip chip--danger" type="button" hidden>清空历史</button>
         </div>
-        <p class="list-hint">想再唱一遍？点右侧「再来一次」直接回到队列。</p>
+        <p class="list-hint">想再唱一遍？点右侧「再来一次」直接回到队列；点删除图标可移除单条历史。</p>
         <div id="history" class="list"></div>
       </section>
 

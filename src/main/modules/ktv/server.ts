@@ -2,8 +2,10 @@ import http from 'node:http'
 import path from 'node:path'
 import fs from 'node:fs'
 import os from 'node:os'
+import crypto from 'node:crypto'
 import type { Socket } from 'node:net'
 import { Readable, type Duplex } from 'node:stream'
+import { app } from 'electron'
 import { WebSocketServer, WebSocket } from 'ws'
 import qrcode from 'qrcode-generator'
 import { getAddress } from '@common/utils/nodejs'
@@ -18,6 +20,7 @@ import * as songs from './songs'
 import * as recordings from './recordings'
 import * as stems from './stems'
 import { resolveStemFile } from './stems'
+import * as covers from './covers'
 
 const API_PREFIX = '/ktv'
 const MAX_BODY_SIZE = 512 * 1024
@@ -77,6 +80,21 @@ const sendText = (res: http.ServerResponse, code: number, text: string) => {
 }
 
 const getStaticRoot = () => path.join(global.staticPath, 'ktv')
+
+// 前端静态资源版本：应用版本 + 静态文件大小/修改时间，前端重连时据此判断是否需要刷新页面
+const computeAssetVersion = () => {
+  const parts: string[] = [app.getVersion()]
+  const root = getStaticRoot()
+  try {
+    for (const name of fs.readdirSync(root).sort()) {
+      try {
+        const stat = fs.statSync(path.join(root, name))
+        if (stat.isFile()) parts.push(`${name}:${stat.size}:${Math.floor(stat.mtimeMs)}`)
+      } catch {}
+    }
+  } catch {}
+  return crypto.createHash('sha1').update(parts.join('|')).digest('hex').slice(0, 16)
+}
 
 const serveStatic = (res: http.ServerResponse, pathname: string) => {
   const root = path.resolve(getStaticRoot())
@@ -225,6 +243,7 @@ let broadcastCache = {
   mic: '',
   reverb: '',
   playback: '',
+  cover: '',
   recording: null as boolean | null,
   stem: '',
   score: null as LX.Ktv.ScoreResult | null,
@@ -240,6 +259,7 @@ const resetBroadcastCache = () => {
     mic: '',
     reverb: '',
     playback: '',
+    cover: '',
     recording: null,
     stem: '',
     score: null,
@@ -287,10 +307,23 @@ const handleSessionUpdate = (snapshot: LX.Ktv.SessionSnapshot) => {
     broadcastCache.reverb = snapshot.reverb
     broadcast({ type: 'reverb', data: { preset: snapshot.reverb } })
   }
-  const playbackKey = `${snapshot.playbackOwner}|${snapshot.browserClientId}|${snapshot.playUrl}`
+  const playbackKey = `${snapshot.playbackOwner}|${snapshot.browserClientId}|${snapshot.playUrl}|${snapshot.playVocalUrl}`
   if (playbackKey != broadcastCache.playback) {
     broadcastCache.playback = playbackKey
-    broadcast({ type: 'playback', data: { owner: snapshot.playbackOwner, clientId: snapshot.browserClientId, playUrl: snapshot.playUrl } })
+    broadcast({
+      type: 'playback',
+      data: {
+        owner: snapshot.playbackOwner,
+        clientId: snapshot.browserClientId,
+        playUrl: snapshot.playUrl,
+        vocalUrl: snapshot.playVocalUrl,
+      },
+    })
+  }
+  const coverUrl = snapshot.coverUrl ?? ''
+  if (coverUrl != broadcastCache.cover) {
+    broadcastCache.cover = coverUrl
+    broadcast({ type: 'cover', data: coverUrl })
   }
   if (snapshot.recording !== broadcastCache.recording) {
     broadcastCache.recording = snapshot.recording
@@ -318,7 +351,7 @@ const routeApi = async(req: http.IncomingMessage, res: http.ServerResponse, url:
   const ip = req.socket.remoteAddress ?? 'unknown'
 
   if (apiPath == '/api/health' && method == 'GET') {
-    sendJson(res, 200, { ok: true })
+    sendJson(res, 200, { ok: true, version: computeAssetVersion() })
     return
   }
 
@@ -483,7 +516,8 @@ const routeApi = async(req: http.IncomingMessage, res: http.ServerResponse, url:
       return null
     })
     if (!payload) return
-    sendJson(res, 200, { ok: true, data: payload })
+    const firstVocalAt = await stems.ensureFirstVocalAt(item.musicInfo).catch(() => 0)
+    sendJson(res, 200, { ok: true, data: { ...payload, firstVocalAt } })
     return
   }
 
@@ -547,6 +581,19 @@ const routeApi = async(req: http.IncomingMessage, res: http.ServerResponse, url:
   if (apiPath == '/api/queue/clear' && method == 'POST') {
     const result = session.clearQueue()
     sendJson(res, result.ok ? 200 : 429, result)
+    return
+  }
+
+  // 已唱历史：清空全部 / 删除单条
+  if (apiPath == '/api/history/clear' && method == 'POST') {
+    const result = session.clearHistory()
+    sendJson(res, result.ok ? 200 : 400, result)
+    return
+  }
+  if (apiPath.startsWith('/api/history/') && method == 'DELETE') {
+    const historyId = decodeURIComponent(apiPath.slice('/api/history/'.length))
+    const result = session.removeHistory(historyId)
+    sendJson(res, result.ok ? 200 : 404, result)
     return
   }
 
@@ -905,8 +952,37 @@ const handleRequest = (req: http.IncomingMessage, res: http.ServerResponse) => {
     return
   }
 
-  // 模式 B：浏览器发声使用的音频反向代理（原曲 / 伴奏），支持 Range
-  if ((subPath.startsWith('/audio/') || subPath.startsWith('/accompaniment/')) &&
+  // 本地缓存的歌曲封面图片
+  if (subPath.startsWith('/cover/') && (req.method == 'GET' || req.method == 'HEAD')) {
+    const key = subPath.slice('/cover/'.length)
+    const found = covers.resolveCoverFile(key)
+    if (!found) {
+      sendText(res, 404, 'Not Found')
+      return
+    }
+    let size = 0
+    try {
+      size = fs.statSync(found.file).size
+    } catch {
+      sendText(res, 404, 'Not Found')
+      return
+    }
+    res.writeHead(200, {
+      'Content-Type': found.type,
+      'Content-Length': size,
+      'Cache-Control': 'public, max-age=3600',
+      'X-Content-Type-Options': 'nosniff',
+    })
+    if (req.method == 'HEAD') {
+      res.end()
+      return
+    }
+    fs.createReadStream(found.file).pipe(res)
+    return
+  }
+
+  // 模式 B：浏览器发声使用的音频反向代理（原曲 / 伴奏 / 导唱人声轨），支持 Range
+  if ((subPath.startsWith('/audio/') || subPath.startsWith('/accompaniment/') || subPath.startsWith('/vocal/')) &&
     (req.method == 'GET' || req.method == 'HEAD')) {
     const token = getToken(req, url)
     if (!auth.verifyToken(token)) {
@@ -917,6 +993,24 @@ const handleRequest = (req: http.IncomingMessage, res: http.ServerResponse) => {
     const item = session.findQueueItem(queueId)
     if (!item) {
       sendText(res, 404, 'Not Found')
+      return
+    }
+    // 伴奏地址优先返回已缓存的分轨伴奏，未缓存时回退原曲
+    if (subPath.startsWith('/accompaniment/')) {
+      const instrumental = stems.resolveStemFileByMusicInfo(item.musicInfo, 'instrumental')
+      if (instrumental) {
+        serveStem(req, res, instrumental)
+        return
+      }
+    }
+    // 导唱人声轨：仅返回已缓存的分轨人声，缺失时由大屏静默忽略
+    if (subPath.startsWith('/vocal/')) {
+      const vocal = stems.resolveStemFileByMusicInfo(item.musicInfo, 'vocal')
+      if (!vocal) {
+        sendText(res, 404, 'Not Found')
+        return
+      }
+      serveStem(req, res, vocal)
       return
     }
     // 优先使用本地缓存的原曲音频，避免重复走在线源
@@ -1137,6 +1231,9 @@ export const startServer = async(port: string, bindLan: boolean): Promise<LX.Ktv
   session.setHandlers({
     update: handleSessionUpdate,
     notice: handleNotice,
+    effect: (kind, clientId) => {
+      broadcastToScreens({ type: 'effect', data: { kind, clientId: clientId || '' } })
+    },
   })
 
   currentPort = String(portNum)

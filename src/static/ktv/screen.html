@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="theme-color" content="#08090f" />
     <meta name="color-scheme" content="dark" />
+    <meta name="referrer" content="no-referrer" />
     <title>家庭K歌 · 电视大屏</title>
     <link rel="icon" href="data:," />
     <link rel="stylesheet" href="./screen.css" />
@@ -94,7 +95,14 @@
 
       <main class="stage__main">
         <aside class="now">
-          <div class="now__cover" id="now-cover"><span class="now__note">♪</span></div>
+          <div class="now__cover" id="now-cover">
+            <span class="now__note">♪</span>
+            <div class="countdown" id="countdown" hidden>
+              <p class="countdown__label">前奏</p>
+              <div class="countdown__num" id="countdown-num">3</div>
+              <p class="countdown__hint">准备好了吗</p>
+            </div>
+          </div>
           <p class="now__state">
             <span class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
             <span id="now-state">等待点歌</span>
@@ -143,12 +151,6 @@
         <p class="scorecard__sub" id="scorecard-sub"></p>
         <p class="scorecard__tip">音准稳定度 + 演唱活跃度合成 · 仅供娱乐，非专业评判</p>
       </div>
-
-      <div class="countdown" id="countdown" hidden>
-        <p class="countdown__label">前奏</p>
-        <div class="countdown__num" id="countdown-num">3</div>
-        <p class="countdown__hint">准备好了吗</p>
-      </div>
     </section>
 
     <aside class="qr-dock" id="qr-dock">
@@ -168,6 +170,8 @@
 
     <div class="toast" id="toast" hidden></div>
 
+    <script src="./pitch-shifter-fallback.js"></script>
+    <script src="./effects.js"></script>
     <script src="./screen.js"></script>
   </body>
 </html>

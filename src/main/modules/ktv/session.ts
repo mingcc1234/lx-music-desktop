@@ -6,6 +6,7 @@ import { sendTaskbarButtonClick } from '@main/modules/winMain'
 import { request } from './bridge'
 import { getSessionId, getNickname } from './auth'
 import * as stemsStore from './stems'
+import * as covers from './covers'
 
 const NOTIFY_THROTTLE = 250
 const NEXT_COOLDOWN = 2000
@@ -137,13 +138,18 @@ const sanitizeQueueItem = (raw: any): LX.Ktv.QueueItem | null => {
   }
 }
 
-// 气氛音效：主机侧独立播放，1 秒内只允许一次
+// 气氛音效：跟随发声渠道播放（电脑发声时主机播放，大屏发声时大屏浏览器播放），1 秒内只允许一次
 export const playEffect = (kind: LX.Ktv.EffectKind): { ok: boolean, message: string } => {
   if (kind != 'applause' && kind != 'cheer' && kind != 'boo') return { ok: false, message: '音效类型无效' }
   const now = Date.now()
   if (now - lastEffectAt < EFFECT_COOLDOWN) return { ok: false, message: '音效响应中，稍等一下' }
   lastEffectAt = now
-  void request('effect', { kind }).catch(() => {})
+  if (playbackOwner != 'browser') {
+    void request('effect', { kind }).catch(() => {})
+  }
+  if (playbackOwner != 'desktop') {
+    effectHandler?.(kind, browserClientId)
+  }
   return { ok: true, message: 'ok' }
 }
 
@@ -227,7 +233,8 @@ const resumeHost = (progress: number, browserStatus: LX.Ktv.PlaybackState['statu
     else if (!wantPlay && browserStatus == 'paused' && host.status == 'playing') sendControl('pause')
     return
   }
-  if (hostSuspended && hostLoadedMusicId == musicInfo.id) {
+  const hostStatus = global.lx.player_status.status
+  if (hostSuspended && hostLoadedMusicId == musicInfo.id && (hostStatus == 'playing' || hostStatus == 'paused')) {
     // 主机端音频资源仍在缓存中：跳回进度后按原播放状态继续，几乎无感
     if (progress > 1) sendControl('seek', progress)
     if (wantPlay) sendControl('play')
@@ -242,7 +249,22 @@ const resumeHost = (progress: number, browserStatus: LX.Ktv.PlaybackState['statu
   }).catch(() => {})
 }
 
-const getPlayUrl = () => (nowPlaying ? `/ktv/audio/${encodeURIComponent(nowPlaying.queueId)}` : '')
+const getPlayUrl = () => {
+  if (!nowPlaying) return ''
+  const queueId = encodeURIComponent(nowPlaying.queueId)
+  // 浏览器发声时，伴唱/导唱播放已缓存的伴奏分轨；未缓存或原唱时回退原曲
+  if (vocalMode != 'original' && stemsStore.hasCachedStem(nowPlaying.musicInfo)) {
+    return `/ktv/accompaniment/${queueId}`
+  }
+  return `/ktv/audio/${queueId}`
+}
+
+// 浏览器导唱：伴奏轨之外再叠加人声轨，按 guideLevel 控制人声占比
+const getVocalUrl = () => {
+  if (!nowPlaying || vocalMode != 'guide') return ''
+  if (!stemsStore.hasCachedStem(nowPlaying.musicInfo)) return ''
+  return `/ktv/vocal/${encodeURIComponent(nowPlaying.queueId)}`
+}
 
 // 取歌曲封面：不同音源字段位置不同（在线歌曲在 meta.picUrl）
 const getCoverUrl = (musicInfo?: LX.Music.MusicInfo | null) => {
@@ -398,6 +420,40 @@ const getStemReadyMap = (): Record<string, boolean> => {
 
 // 缓存当前歌曲的封面地址：部分点歌结果 musicInfo 里没有封面，只有桌面渲染端解析后的 picUrl
 let nowPlayingCover = { queueId: '', url: '' }
+// 正在解析封面的歌曲，避免重复请求
+const resolvingCoverQueueIds = new Set<string>()
+
+// 当前歌曲缺少封面时，通过渲染端向音源解析封面并回写到 musicInfo，供大屏与手机端展示
+// 同时把封面下载到本地磁盘缓存，后续直接由 KTV 服务提供
+const resolveNowPlayingCover = (queueId: string, musicInfo: LX.Music.MusicInfo) => {
+  if (!queueId || !musicInfo?.id) return
+  const cacheCover = (musicInfo: LX.Music.MusicInfo, remoteUrl: string) => {
+    void covers.ensureCover(musicInfo, remoteUrl).then((url) => {
+      if (!url || !nowPlaying || nowPlaying.queueId != queueId) return
+      scheduleUpdate()
+    }).catch(() => {})
+  }
+  const remoteUrl = getCoverUrl(musicInfo)
+  if (remoteUrl) {
+    cacheCover(musicInfo, remoteUrl)
+    return
+  }
+  if (resolvingCoverQueueIds.has(queueId)) return
+  resolvingCoverQueueIds.add(queueId)
+  void request<string>('pic', { musicInfo }, 15000).then((url) => {
+    resolvingCoverQueueIds.delete(queueId)
+    if (!url || !nowPlaying || nowPlaying.queueId != queueId) return
+    const info = nowPlaying.musicInfo as unknown as { meta?: Record<string, any> }
+    if (!info.meta) info.meta = {}
+    info.meta.picUrl = url
+    nowPlayingCover = { queueId, url }
+    schedulePersist()
+    scheduleUpdate()
+    cacheCover(nowPlaying.musicInfo, url)
+  }).catch(() => {
+    resolvingCoverQueueIds.delete(queueId)
+  })
+}
 
 // 模式 B 下需要主机播放器让出当前歌曲的原始地址，供反向代理使用
 export const getNowPlayingMusicInfo = () => nowPlaying?.musicInfo ?? null
@@ -419,14 +475,17 @@ let pendingNotifies = false
 
 let updateHandler: ((snapshot: LX.Ktv.SessionSnapshot) => void) | null = null
 let noticeHandler: ((text: string) => void) | null = null
+let effectHandler: ((kind: LX.Ktv.EffectKind, clientId: string) => void) | null = null
 
 
 export const setHandlers = (handlers: {
   update: (snapshot: LX.Ktv.SessionSnapshot) => void
   notice: (text: string) => void
+  effect?: (kind: LX.Ktv.EffectKind, clientId: string) => void
 }) => {
   updateHandler = handlers.update
   noticeHandler = handlers.notice
+  effectHandler = handlers.effect ?? null
 }
 
 const createQueueId = () => `q_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`
@@ -519,6 +578,8 @@ export const getSnapshot = (): LX.Ktv.SessionSnapshot => {
     playbackOwner,
     browserClientId: playbackOwner == 'desktop' ? '' : browserClientId,
     playUrl: playbackOwner == 'desktop' ? '' : getPlayUrl(),
+    playVocalUrl: playbackOwner == 'desktop' ? '' : getVocalUrl(),
+    coverUrl: covers.getCachedCoverUrl(nowPlaying?.musicInfo),
     recording,
     stem: currentStem ? { ...currentStem } : null,
     stems: Object.fromEntries(Object.entries(stems).map(([id, item]) => [id, { ...item }])),
@@ -713,6 +774,26 @@ export const removeFromQueue = (queueId: string, token?: string): { ok: boolean,
   return { ok: true, message: '已删除' }
 }
 
+// 删除单条已唱历史
+export const removeHistory = (historyId: string): { ok: boolean, message: string } => {
+  const index = history.findIndex(item => item.historyId == historyId)
+  if (index < 0) return { ok: false, message: '历史记录不存在' }
+  history.splice(index, 1)
+  schedulePersist()
+  scheduleUpdate()
+  return { ok: true, message: '已删除历史' }
+}
+
+// 清空全部已唱历史
+export const clearHistory = (): { ok: boolean, message: string } => {
+  if (!history.length) return { ok: true, message: '历史记录已经是空的' }
+  const count = history.length
+  history = []
+  schedulePersist()
+  scheduleUpdate()
+  return { ok: true, message: `已清空 ${count} 条历史` }
+}
+
 export const moveToTop = (queueId: string): { ok: boolean, message: string } => {
   const index = queue.findIndex(item => item.queueId == queueId)
   if (index < 0) return { ok: false, message: '队列里没有这首歌' }
@@ -781,6 +862,7 @@ export const dispatchNext = async(): Promise<boolean> => {
   nowPlaying = next
   lastScore = null
   nowPlayingCover = { queueId: next.queueId, url: getCoverUrl(next.musicInfo) }
+  resolveNowPlayingCover(next.queueId, next.musicInfo)
   pruneStems()
   schedulePersist()
   playUrl = getPlayUrl()
@@ -845,15 +927,30 @@ export const control = (action: string, value?: unknown): { ok: boolean, message
   const isBrowser = playbackOwner == 'browser'
   switch (action) {
     case 'play':
-      if (!nowPlaying && queue.length) {
-        void dispatchNext()
-        break
+      if (!nowPlaying) {
+        if (queue.length) {
+          void dispatchNext()
+          break
+        }
+        // 没有正在演唱/待唱歌曲时不向电脑播放器发送 play，避免把播放器上一次的普通歌曲放出来
+        return { ok: false, message: '还没有点歌' }
       }
       if (isBrowser) {
         browserState.status = 'playing'
         if (hostPendingStop) sendControl('play')
         stateRevision++
         scheduleUpdate()
+        break
+      }
+      if (!global.lx.player_status.isKtv && hostLoadedMusicId != nowPlaying.musicInfo.id) {
+        // 主机当前不是这首 KTV 歌曲：重新加载当前点歌，避免误播放电脑播放器里的旧歌曲
+        const musicInfo = nowPlaying.musicInfo
+        const queueId = nowPlaying.queueId
+        hostPendingStop = false
+        hostSuspended = false
+        void request('play', { musicInfo, queueId, progress: 0 }).then(() => {
+          if (nowPlaying?.queueId == queueId) hostLoadedMusicId = musicInfo.id
+        }).catch(() => {})
         break
       }
       sendControl('play')
@@ -1115,6 +1212,7 @@ export const resetSession = () => {
   lastStemReadyJson = ''
   lastScore = null
   lastEffectAt = 0
+  resolvingCoverQueueIds.clear()
   if (notifyTimer) {
     clearTimeout(notifyTimer)
     notifyTimer = null

@@ -90,6 +90,8 @@
     audioSinkId: '',
     soundDevicesSupported: false,
     soundDevices: [],
+    // 当前页面加载的静态资源版本（重连时对比，资源更新后自动刷新页面）
+    assetVersion: '',
   }
 
   var dom = {}
@@ -166,6 +168,8 @@
     dom.queueCount = $('queue-count')
     dom.btnClearQueue = $('btn-clear-queue')
     dom.history = $('history')
+    dom.historyCount = $('history-count')
+    dom.btnClearHistory = $('btn-clear-history')
     dom.favorites = $('favorites')
     dom.favoriteCount = $('favorite-count')
     dom.heroNext = $('hero-next')
@@ -699,6 +703,24 @@
     }
   }
 
+  // 电脑端更新/重启后静态资源版本变化：重连时自动刷新页面加载新资源
+  function checkAssetVersion() {
+    fetch('/ktv/api/health', { cache: 'no-store' }).then(function (res) {
+      return res.json()
+    }).then(function (data) {
+      var version = data && data.version
+      if (!version) return
+      if (!app.assetVersion) {
+        app.assetVersion = version
+        return
+      }
+      if (app.assetVersion !== version) {
+        app.assetVersion = version
+        location.reload()
+      }
+    }).catch(function () {})
+  }
+
   function connectWs() {
     if (!app.token) return
     closeWs()
@@ -715,6 +737,7 @@
       refreshIndexCounts()
       syncFavoritesWithHost()
       scheduleSnapshotSave()
+      checkAssetVersion()
     }
     ws.onmessage = function (event) {
       var message
@@ -764,6 +787,11 @@
       case 'history':
         app.snapshot.history = message.data
         renderHistory()
+        scheduleSnapshotSave()
+        break
+      case 'cover':
+        app.snapshot.coverUrl = message.data || ''
+        renderNowPlaying()
         scheduleSnapshotSave()
         break
       case 'lyric':
@@ -882,8 +910,9 @@
     }
   }
 
-  function setCover(node, media) {
-    var pic = (media && media.meta && media.meta.picUrl) || (media && media.picUrl)
+  function setCover(node, media, cachedUrl) {
+    // 优先使用电脑端已缓存的本地封面，没有再回退到音源原始封面地址
+    var pic = cachedUrl || (media && media.meta && media.meta.picUrl) || (media && media.picUrl)
     if (pic) {
       node.style.backgroundImage = 'url("' + String(pic).replace(/"/g, '%22') + '")'
       node.classList.add('has-img')
@@ -1578,7 +1607,7 @@
     dom.heroState.textContent = playing ? '演唱中' : paused ? '已暂停' : media ? '准备中' : '等待点歌'
     dom.heroSong.textContent = title
     dom.heroMeta.textContent = meta
-    setCover(dom.heroCover, media)
+    setCover(dom.heroCover, media, app.snapshot && app.snapshot.coverUrl)
 
     var next = app.snapshot && app.snapshot.queue && app.snapshot.queue[0]
     if (next && next.musicInfo) {
@@ -1592,7 +1621,7 @@
     dom.miniSub.textContent = media
       ? (playing ? '演唱中' : paused ? '已暂停' : '准备中') + (requester ? ' · ' + requester : '')
       : '等待点歌'
-    setCover(dom.miniCover, media)
+    setCover(dom.miniCover, media, app.snapshot && app.snapshot.coverUrl)
 
     dom.sheetSong.textContent = title
     dom.sheetSinger.textContent = [singer, requester].filter(Boolean).join(' · ') || '等待点歌'
@@ -1707,6 +1736,8 @@
   function renderHistory() {
     if (!dom.history) return
     var history = (app.snapshot && app.snapshot.history) || []
+    if (dom.historyCount) dom.historyCount.textContent = history.length + ' 首'
+    if (dom.btnClearHistory) dom.btnClearHistory.hidden = !history.length
     dom.history.innerHTML = ''
     if (!history.length) {
       dom.history.appendChild(emptyBlock('♪', '还没有唱过的歌，点一首开唱吧'))
@@ -1724,6 +1755,17 @@
       meta.appendChild(historyName)
       meta.appendChild(el('p', 'row__sub', [musicInfo.singer || '未知歌手', (item.requestedBy || '家人') + ' 唱的'].join(' · ')))
       row.appendChild(meta)
+
+      var removeBtn = el('button', 'mini-btn')
+      removeBtn.type = 'button'
+      removeBtn.setAttribute('aria-label', '删除历史')
+      removeBtn.innerHTML = ICON_DEL
+      removeBtn.addEventListener('click', function () {
+        api('/history/' + encodeURIComponent(item.historyId), { method: 'DELETE' })
+          .then(function (data) { toast(data.message || '已删除历史') })
+          .catch(function (err) { toast(err.message) })
+      })
+      row.appendChild(removeBtn)
 
       row.appendChild(renderFavoriteButton(musicInfo))
 
@@ -2090,6 +2132,14 @@
       if (!window.confirm('确定清空已点队列吗？正在演唱的歌曲会保留。')) return
       api('/queue/clear', { method: 'POST' })
         .then(function (data) { toast(data.message || '已清空') })
+        .catch(function (err) { toast(err.message) })
+    })
+    if (dom.btnClearHistory) dom.btnClearHistory.addEventListener('click', function () {
+      var history = (app.snapshot && app.snapshot.history) || []
+      if (!history.length) return
+      if (!window.confirm('确定清空所有已唱历史吗？')) return
+      api('/history/clear', { method: 'POST' })
+        .then(function (data) { toast(data.message || '已清空历史') })
         .catch(function (err) { toast(err.message) })
     })
 

@@ -136,6 +136,10 @@ declare namespace LX {
       browserClientId: string
       // 浏览器发声时当前歌曲的浏览器播放地址（相对路径，无则为空）
       playUrl: string
+      // 浏览器发声：导唱模式下人声轨播放地址（相对路径，无则为空）
+      playVocalUrl: string
+      // 当前歌曲已缓存封面的本地访问地址（相对路径，无缓存则为空）
+      coverUrl: string
       // 是否正在录音
       recording: boolean
       // 当前歌曲的伴奏分轨处理进度（无则 null）
@@ -227,6 +231,8 @@ declare namespace LX {
     | Action<'queueRemove', QueueAction>
     | Action<'queueTop', QueueAction>
     | Action<'queueClear'>
+    | Action<'historyRemove', { historyId: string }>
+    | Action<'historyClear'>
     | Action<'queueAdd', { musicInfo: LX.Music.MusicInfo, requestedBy?: string }>
     | Action<'queueReplace', { musicInfo: LX.Music.MusicInfo, requestedBy?: string }>
     | Action<'control', ControlAction>
@@ -248,6 +254,7 @@ declare namespace LX {
     | Action<'stemCheck', { musicInfos: LX.Music.MusicInfo[] }>
     | Action<'stemCancel'>
     | Action<'cacheCheck', { musicInfos: LX.Music.MusicInfo[] }>
+    | Action<'cacheRemove', { musicInfo: LX.Music.MusicInfo }>
     | Action<'writeAudioCache', { musicInfo: LX.Music.MusicInfo, buffer: ArrayBuffer, mime: string }>
     | Action<'cachedAudioUrl', { musicInfo: LX.Music.MusicInfo }>
     | Action<'stemProgress', { stems: Record<string, StemProgress>, ready?: Record<string, boolean> }>
@@ -275,6 +282,8 @@ declare namespace LX {
       musicInfoId: string | null
       hasWordByWord: boolean
       lines: LyricLine[]
+      // 人声分轨检测到的首次起唱时间（毫秒，0 表示未检测/无人声轨）
+      firstVocalAt?: number
     }
 
     interface RawLyricInfo {
@@ -297,7 +306,7 @@ declare namespace LX {
 
     interface BridgeRequest {
       id: string
-      method: 'ping' | 'search' | 'play' | 'stop' | 'lyric' | 'precheck' | 'hot' | 'effect' | 'getUrl' | 'recordStart' | 'recordStop' | 'scoreSnapshot'
+      method: 'ping' | 'search' | 'play' | 'stop' | 'lyric' | 'precheck' | 'hot' | 'effect' | 'getUrl' | 'pic' | 'recordStart' | 'recordStop' | 'scoreSnapshot'
       params?: any
     }
 

@@ -125,7 +125,7 @@
             <base-input :model-value="cacheMaxInput" type="number" :class="$style.cacheInput" placeholder="0.5-100" @update:model-value="handleCacheMaxInput" />
           </div>
           <p v-if="cacheInfo.dir" :class="$style.cachePath" :title="cacheInfo.dir">{{ cacheInfo.dir }}</p>
-          <p :class="$style.tip">只有点过的歌和收藏的歌才会缓存到这里（搜索和热门结果不会自动缓存），下次启动仍保留；空闲时自动为这些歌曲缓存原曲并生成伴奏分轨，原曲与伴奏都按「歌名 - 歌手」存放在同一缓存文件夹中。默认上限 5 GB，可调 0.5~100 GB，超出上限时自动淘汰最早生成的缓存；清空缓存会同时清空歌曲缓存、原曲音频和伴奏缓存（收藏保留）</p>
+          <p :class="$style.tip">只有点过的歌和收藏的歌才会缓存到这里（搜索和热门结果不会自动缓存），下次启动仍保留；空闲时自动为这些歌曲缓存原曲并生成伴奏分轨，原曲与伴奏都按「歌名 - 歌手」存放在同一缓存文件夹中。默认上限 5 GB，可调 0.5~100 GB，超出上限时自动淘汰最早生成的缓存；清空缓存会同时清空歌曲缓存、原曲音频、伴奏、歌词和封面缓存（收藏保留），也可逐条删除单首歌曲的缓存</p>
           <p v-if="cacheTip" :class="$style.copyTip">{{ cacheTip }}</p>
           <p v-if="!cachedSongs.length" :class="$style.tip">还没有缓存的歌曲</p>
           <ul v-else :class="[$style.queue, $style.cachedList]">
@@ -139,6 +139,7 @@
               <span v-else-if="queueStem(item.id).text" :class="[$style.queueStem, { [$style.queueStemError]: queueStem(item.id).error }]">{{ queueStem(item.id).text }}</span>
               <span :class="$style.queueActions">
                 <base-btn min outline @click="addSong(item)">点歌</base-btn>
+                <base-btn min outline @click="removeCacheSong(item)">删除</base-btn>
               </span>
             </li>
           </ul>
@@ -189,7 +190,10 @@
         </div>
 
         <div :class="$style.card">
-          <p :class="$style.cardTitle">已唱历史（最近 {{ history.length }} 首）</p>
+          <div :class="$style.cardHead">
+            <p :class="$style.cardTitle">已唱历史（最近 {{ history.length }} 首）</p>
+            <base-btn v-if="history.length" min outline @click="clearHistory">清空历史</base-btn>
+          </div>
           <p v-if="!history.length" :class="$style.tip">还没有唱完的歌</p>
           <ul :class="$style.queue">
             <li v-for="item in history" :key="item.historyId" :class="$style.queueItem">
@@ -200,6 +204,7 @@
               <span v-if="hasStem(item.musicInfo)" :class="$style.stemReady">有伴奏</span>
               <span :class="$style.queueBy">{{ item.requestedBy }}</span>
               <span :class="$style.queueActions">
+                <base-btn min outline @click="removeHistoryItem(item)">删除</base-btn>
                 <base-btn min outline @click="queueAgain(item)">再来一次</base-btn>
               </span>
             </li>
@@ -364,6 +369,43 @@ export default {
         await refreshCachedSongs()
       } catch (err) {
         showCacheTip(err?.message || '清空缓存失败')
+      }
+    }
+    // 删除单首缓存歌曲：同时清理原曲、伴奏、歌词、封面缓存并从缓存列表移除（收藏也会取消）
+    const removeCacheSong = async(item) => {
+      if (!item?.id) return
+      if (!window.confirm(`确定删除《${item.name || '未知歌曲'}》的缓存吗？将同时删除其原曲、伴奏、歌词和封面缓存，若已收藏也会一并取消收藏。`)) return
+      try {
+        const result = await sendKtvAction('cacheRemove', { musicInfo: JSON.parse(JSON.stringify(item)) })
+        if (result && result.ok === false) {
+          showCacheTip(result.message || '删除缓存失败')
+          return
+        }
+        if (result?.info) cacheInfo.value = result.info
+        showCacheTip(result?.message || '已删除缓存')
+        resetKtvStemCacheState()
+        await refreshCachedSongs()
+      } catch (err) {
+        showCacheTip(err?.message || '删除缓存失败')
+      }
+    }
+    const removeHistoryItem = async(item) => {
+      if (!item?.historyId) return
+      try {
+        const result = await sendKtvAction('historyRemove', { historyId: item.historyId })
+        if (result && result.ok === false) showSongTip(result.message || '删除历史失败')
+      } catch (err) {
+        showSongTip(err?.message || '删除历史失败')
+      }
+    }
+    const clearHistory = async() => {
+      if (!history.value.length) return
+      if (!window.confirm('确定清空所有已唱历史吗？')) return
+      try {
+        const result = await sendKtvAction('historyClear')
+        if (result && result.ok === false) showSongTip(result.message || '清空历史失败')
+      } catch (err) {
+        showSongTip(err?.message || '清空历史失败')
       }
     }
     watch(() => appSetting['ktv.cacheMaxSize'], val => {
@@ -743,6 +785,9 @@ export default {
       openCacheFolder,
       handleCacheMaxInput,
       clearCache,
+      removeCacheSong,
+      removeHistoryItem,
+      clearHistory,
       copyTip,
       fixedCopyTip,
       progressPercent,
