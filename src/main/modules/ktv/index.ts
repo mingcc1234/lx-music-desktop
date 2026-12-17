@@ -45,7 +45,7 @@ export default () => {
         sendPitch(params.data.freq, params.data.rms)
         return { ok: true }
       case 'setPlaybackOwner':
-        return session.setPlaybackOwner(params.data.owner)
+        return session.setPlaybackOwner(params.data.owner, params.data.clientId)
       case 'recording':
         return session.setRecording(params.data.start)
       case 'recordingSave': {

@@ -3,6 +3,8 @@
   'use strict'
 
   var TOKEN_KEY = 'lx_ktv_screen_token'
+  var CLIENT_KEY = 'lx_ktv_screen_client_id'
+  var SINK_KEY = 'lx_ktv_screen_sink_id'
   var INVITE_TTL = 30000
   var MAX_RETRY_DELAY = 8000
   var MAX_QUEUE_ROWS = 6
@@ -44,12 +46,17 @@
     scoreTimer: null,
     currentQueueId: null,
     // 模式 B：本屏浏览器 <audio> 发声
+    clientId: '',
     audio: null,
     audioQueueId: null,
     audioPendingSeek: 0,
     audioBlocked: false,
     audioSeekGuardAt: 0,
     soundHintShown: false,
+    // 浏览器输出设备选择（Chromium 支持 setSinkId 时可用）
+    audioSinkId: '',
+    soundDevicesSupported: false,
+    soundDevices: [],
   }
 
   var SPECTRUM_BARS = 32
@@ -99,6 +106,7 @@
     dom.scorecardNum = $('scorecard-num')
     dom.scorecardSub = $('scorecard-sub')
     dom.soundToggle = $('sound-toggle')
+    dom.soundDevice = $('sound-device')
   }
 
   // token 过期时静默重新进入并重放请求，大屏不会弹出「登录已失效」
@@ -279,8 +287,9 @@
         renderNow()
         break
       case 'playback':
-        // 模式 B：发声方/播放地址变化（大屏切本屏出声、切歌）
+        // 模式 B：发声方/实际出声端/播放地址变化（大屏切本屏出声、手机接管、切歌）
         app.snapshot.playbackOwner = message.data && message.data.owner
+        app.snapshot.browserClientId = (message.data && message.data.clientId) || ''
         app.snapshot.playUrl = message.data && message.data.playUrl
         syncAudio()
         break
@@ -366,20 +375,122 @@
     return (app.snapshot && app.snapshot.playbackOwner) || 'desktop'
   }
 
+  function getOrCreateClientId() {
+    var id = ''
+    try {
+      id = localStorage.getItem(CLIENT_KEY) || ''
+    } catch (e) {}
+    if (!id) {
+      id = 'screen_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8)
+      try {
+        localStorage.setItem(CLIENT_KEY, id)
+      } catch (e) {}
+    }
+    return id
+  }
+
+  // 浏览器发声中，指定了客户端时只有对应端出声；未指定时由大屏页默认出声
+  function isActiveBrowserPlayer() {
+    var owner = getPlaybackOwner()
+    if (owner !== 'browser' && owner !== 'both') return false
+    var activeId = (app.snapshot && app.snapshot.browserClientId) || ''
+    return !activeId || activeId === app.clientId
+  }
+
   function isLocalAudio() {
-    return getPlaybackOwner() === 'browser' && !!app.audio && !!app.audioQueueId
+    return isActiveBrowserPlayer() && !!app.audio && !!app.audioQueueId
   }
 
   function renderSoundButton() {
     if (!dom.soundToggle) return
     var owner = getPlaybackOwner()
+    var active = isActiveBrowserPlayer()
+    var text = '本屏出声'
+    if (active) {
+      if (owner === 'both') text = app.audioBlocked ? '点此恢复本屏出声' : '本屏出声中 · 切回仅电脑'
+      else text = '本屏出声中 · 切回电脑'
+    }
     dom.soundToggle.hidden = false
-    dom.soundToggle.classList.toggle('is-on', owner === 'browser')
-    dom.soundToggle.textContent = owner === 'browser' ? '本屏出声中 · 切回电脑' : '本屏出声'
+    dom.soundToggle.classList.toggle('is-on', active)
+    dom.soundToggle.textContent = text
+    updateSoundDeviceSelect()
+  }
+
+  /* ---------- 浏览器输出设备选择（setSinkId） ---------- */
+
+  function supportsOutputDeviceSelect() {
+    return typeof HTMLMediaElement !== 'undefined' &&
+      typeof HTMLMediaElement.prototype.setSinkId === 'function' &&
+      !!(navigator.mediaDevices && typeof navigator.mediaDevices.enumerateDevices === 'function')
+  }
+
+  function updateSoundDeviceSelect() {
+    var select = dom.soundDevice
+    if (!select) return
+    var show = app.soundDevicesSupported && isActiveBrowserPlayer()
+    select.hidden = !show
+    if (!show) return
+    var list = [{ deviceId: '', label: '系统默认输出' }].concat(app.soundDevices)
+    var key = list.map(function (item) { return item.deviceId + ':' + item.label }).join('|')
+    if (select.dataset.optionsKey !== key) {
+      select.dataset.optionsKey = key
+      select.innerHTML = ''
+      list.forEach(function (item) {
+        var option = document.createElement('option')
+        option.value = item.deviceId
+        option.textContent = item.label
+        select.appendChild(option)
+      })
+    }
+    select.value = app.audioSinkId || ''
+  }
+
+  function applyAudioSinkId(audio) {
+    if (!audio || typeof audio.setSinkId !== 'function') return
+    var sinkId = app.audioSinkId || ''
+    audio.setSinkId(sinkId).catch(function () {
+      if (!sinkId) {
+        toast('浏览器输出设备切换失败')
+        return
+      }
+      // 之前选择的设备不可用时回退到系统默认输出
+      app.audioSinkId = ''
+      try { localStorage.removeItem(SINK_KEY) } catch (e) {}
+      audio.setSinkId('').catch(function () {})
+      refreshSoundDevices()
+    })
+  }
+
+  function refreshSoundDevices() {
+    app.soundDevicesSupported = supportsOutputDeviceSelect()
+    if (!app.soundDevicesSupported) {
+      app.soundDevices = []
+      updateSoundDeviceSelect()
+      return
+    }
+    navigator.mediaDevices.enumerateDevices().then(function (devices) {
+      var list = []
+      devices.forEach(function (device) {
+        if (device.kind !== 'audiooutput') return
+        if (!device.deviceId || device.deviceId === 'default' || device.deviceId === 'communications') return
+        list.push({ deviceId: device.deviceId, label: device.label || ('输出设备 ' + (list.length + 1)) })
+      })
+      app.soundDevices = list
+      if (app.audioSinkId && !list.some(function (item) { return item.deviceId === app.audioSinkId })) {
+        app.audioSinkId = ''
+        try { localStorage.removeItem(SINK_KEY) } catch (e) {}
+        applyAudioSinkId(app.audio)
+      }
+      updateSoundDeviceSelect()
+    }).catch(function () {
+      app.soundDevices = []
+      updateSoundDeviceSelect()
+    })
   }
 
   function reportProgress(payload) {
-    if (getPlaybackOwner() !== 'browser' || !app.token) return
+    // 同时发声时进度以主机为准，浏览器只跟随，不上报
+    if (getPlaybackOwner() !== 'browser' || !isActiveBrowserPlayer() || !app.token) return
     var audio = app.audio
     var body = payload
     if (!body) {
@@ -390,11 +501,13 @@
         status: audio.paused ? 'paused' : 'playing',
       }
     }
+    body.clientId = app.clientId
     api('/progress', { method: 'POST', body: body }).catch(function () {})
   }
 
   function reportProgressBeat() {
-    if (getPlaybackOwner() !== 'browser') return
+    // 同时发声时进度以主机为准，浏览器不参与上报
+    if (getPlaybackOwner() !== 'browser' || !isActiveBrowserPlayer()) return
     var audio = app.audio
     if (!audio || !app.audioQueueId || audio.paused) return
     reportProgress()
@@ -424,9 +537,10 @@
       if (!audio.ended) reportProgress()
     })
     audio.addEventListener('error', function () {
-      if (getPlaybackOwner() === 'browser') toast('音频加载失败，请检查网络后重试')
+      if (getPlaybackOwner() !== 'desktop') toast('音频加载失败，请检查网络后重试')
     })
     app.audio = audio
+    applyAudioSinkId(audio)
     return audio
   }
 
@@ -438,7 +552,7 @@
   // 把主机的播放状态/进度同步到本屏 <audio>（仅浏览器发声模式生效）
   function syncAudio() {
     renderSoundButton()
-    if (getPlaybackOwner() !== 'browser') {
+    if (!isActiveBrowserPlayer()) {
       if (app.audio && !app.audio.paused) app.audio.pause()
       app.audioQueueId = null
       return
@@ -477,17 +591,18 @@
     } else if (!audio.paused) {
       audio.pause()
     }
-    // 手机端拖动进度/重唱后，本屏进度跟随主机下发值
+    // 手机端拖动进度/重唱后，本屏进度跟随主机下发值；同时发声时要求更紧的对齐
+    var driftLimit = getPlaybackOwner() === 'both' ? 1 : 2.5
     if (Date.now() - app.audioSeekGuardAt > 1500 && isFinite(audio.duration) && audio.duration > 0) {
       var target = Number(state.progress) || 0
-      if (Math.abs(audio.currentTime - target) > 2.5) {
+      if (Math.abs(audio.currentTime - target) > driftLimit) {
         try { audio.currentTime = Math.max(0, Math.min(audio.duration - 0.2, target)) } catch (e) {}
       }
     }
   }
 
   function handlePlaybackAction(data) {
-    if (!data || getPlaybackOwner() !== 'browser') return
+    if (!data || !isActiveBrowserPlayer()) return
     var audio = app.audio
     if (!audio) return
     if (data.action === 'play') {
@@ -519,9 +634,39 @@
 
   function toggleLocalSound() {
     if (!app.token || !app.snapshot) return
-    if (getPlaybackOwner() === 'browser') {
+    var owner = getPlaybackOwner()
+    // 同时发声：本屏还没真正出声（多因自动播放被拦截）时，点击只负责恢复播放
+    if (owner === 'both' && (app.audioBlocked || !app.audio || app.audio.paused)) {
+      var resumeAudio = ensureAudio()
+      applyAudioVolume(resumeAudio, getState())
+      app.audioBlocked = false
+      if (!resumeAudio.src) syncAudio()
+      var resumePromise = resumeAudio.play()
+      if (resumePromise && resumePromise.catch) {
+        resumePromise.catch(function () { app.audioBlocked = true })
+      }
+      renderSoundButton()
+      toast('本屏已开始出声')
+      return
+    }
+    // 同时发声且已在出声：点击切回仅电脑
+    if (owner === 'both') {
+      app.snapshot.playbackOwner = 'desktop'
+      app.snapshot.browserClientId = ''
+      app.snapshot.playUrl = ''
+      syncAudio()
+      api('/playback', { method: 'POST', body: { owner: 'desktop' } }).then(function () {
+        toast('已切回仅电脑出声')
+      }).catch(function (err) {
+        toast(err.message || '切换失败')
+        refreshSession().catch(function () {})
+      })
+      return
+    }
+    if (isActiveBrowserPlayer()) {
       // 切回电脑发声
       app.snapshot.playbackOwner = 'desktop'
+      app.snapshot.browserClientId = ''
       app.snapshot.playUrl = ''
       syncAudio()
       api('/playback', { method: 'POST', body: { owner: 'desktop' } }).then(function () {
@@ -548,6 +693,7 @@
     audio.src = '/ktv/audio/' + encodeURIComponent(queueId) + '?k=' + encodeURIComponent(app.token)
     audio.load()
     snapshot.playbackOwner = 'browser'
+    snapshot.browserClientId = app.clientId
     snapshot.playUrl = '/ktv/audio/' + encodeURIComponent(queueId)
     var promise = audio.play()
     if (promise && promise.catch) promise.catch(function () {
@@ -555,13 +701,14 @@
     })
     syncAudio()
     renderNow()
-    api('/playback', { method: 'POST', body: { owner: 'browser' } }).then(function () {
+    api('/playback', { method: 'POST', body: { owner: 'browser', clientId: app.clientId } }).then(function () {
       app.soundHintShown = true
       toast('本屏出声已开启，电脑已停止发声')
     }).catch(function (err) {
       if (app.audio) app.audio.pause()
       app.audioQueueId = null
       snapshot.playbackOwner = 'desktop'
+      snapshot.browserClientId = ''
       snapshot.playUrl = ''
       syncAudio()
       toast(err.message || '切换失败')
@@ -926,6 +1073,16 @@
 
   function bindEvents() {
     if (dom.soundToggle) dom.soundToggle.addEventListener('click', toggleLocalSound)
+    if (dom.soundDevice) {
+      dom.soundDevice.addEventListener('change', function () {
+        app.audioSinkId = dom.soundDevice.value || ''
+        try {
+          if (app.audioSinkId) localStorage.setItem(SINK_KEY, app.audioSinkId)
+          else localStorage.removeItem(SINK_KEY)
+        } catch (e) {}
+        applyAudioSinkId(app.audio)
+      })
+    }
     window.addEventListener('resize', function () {
       if (app.activeLine >= 0) scrollToLine(app.activeLine)
     })
@@ -996,7 +1153,15 @@
 
   function init() {
     cacheDom()
+    app.clientId = getOrCreateClientId()
+    try {
+      app.audioSinkId = localStorage.getItem(SINK_KEY) || ''
+    } catch (e) {}
     bindEvents()
+    refreshSoundDevices()
+    if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+      navigator.mediaDevices.addEventListener('devicechange', refreshSoundDevices)
+    }
     initSpectrum()
     updateClock()
     setInterval(updateClock, 1000)

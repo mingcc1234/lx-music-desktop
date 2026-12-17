@@ -70,6 +70,26 @@
 
         <div :class="$style.card">
           <div :class="$style.cardHead">
+            <p :class="$style.cardTitle">发声渠道</p>
+            <span :class="$style.channelState">{{ playbackOwner === 'browser' ? '浏览器播放' : playbackOwner === 'both' ? '电脑 + 浏览器同时播放' : '电脑播放' }}</span>
+          </div>
+          <div :class="$style.channelActions">
+            <base-btn min :outline="playbackOwner !== 'desktop'" @click="setPlaybackOwner('desktop')">仅电脑</base-btn>
+            <base-btn min :outline="playbackOwner !== 'both'" @click="setPlaybackOwner('both')">同时发声</base-btn>
+            <base-btn min :outline="playbackOwner !== 'browser'" @click="setPlaybackOwner('browser')">仅浏览器</base-btn>
+          </div>
+          <div v-if="playbackOwner !== 'browser'" :class="$style.deviceRow">
+            <span :class="$style.deviceLabel">电脑输出设备</span>
+            <base-selection v-model="mediaDeviceId" :class="$style.deviceSelect" :list="mediaDevices" item-key="deviceId" item-name="label" @change="handleMediaDeviceChange" />
+          </div>
+          <p v-if="playbackOwner === 'browser'" :class="$style.channelTip">浏览器发声由大屏或手机浏览器页面播放；可在对应页面选择浏览器输出设备。若大屏被拦截自动播放，请在大屏页点右上角「本屏出声」。</p>
+          <p v-else-if="playbackOwner === 'both'" :class="$style.channelTip">电脑与大屏浏览器同时发声：两路各自解码同一首歌，不用传输音频流，延迟最低；大屏页右上角可切回仅电脑或选择本屏输出设备。</p>
+          <p v-else :class="$style.channelTip">电脑发声由本程序通过电脑输出设备播放；浏览器发声由大屏或手机浏览器页面播放。</p>
+          <p v-if="channelTip" :class="$style.copyTip">{{ channelTip }}</p>
+        </div>
+
+        <div :class="$style.card">
+          <div :class="$style.cardHead">
             <p :class="$style.cardTitle">已点队列（{{ queue.length }}）</p>
             <base-btn v-if="queue.length" min outline @click="clearQueue">清空队列</base-btn>
           </div>
@@ -128,8 +148,8 @@
 </template>
 
 <script>
-import { computed, ref, onMounted, onBeforeUnmount } from '@common/utils/vueTools'
-import { appSetting } from '@renderer/store/setting'
+import { computed, ref, watch, onMounted, onBeforeUnmount } from '@common/utils/vueTools'
+import { appSetting, updateSetting } from '@renderer/store/setting'
 import { ktv } from '@renderer/store/ktv'
 import { sendKtvAction } from '@renderer/utils/ipc'
 import { useRouter } from '@common/utils/vueRouter'
@@ -161,6 +181,56 @@ export default {
       const percent = Math.min(100, Math.max(0, state.value.progress / duration * 100))
       return `${percent.toFixed(1)}%`
     })
+
+    const playbackOwner = computed(() => ktv.session?.playbackOwner ?? 'desktop')
+    const channelTip = ref('')
+    const setPlaybackOwner = (owner) => {
+      if (playbackOwner.value === owner) return
+      void sendKtvAction('setPlaybackOwner', { owner }).then(result => {
+        if (result && result.ok === false) {
+          channelTip.value = result.message || '切换发声渠道失败'
+          return
+        }
+        if (owner === 'browser') {
+          channelTip.value = '已切换为浏览器发声：请确保大屏页已打开，或在手机遥控里选择「本机浏览器发声」'
+        } else if (owner === 'both') {
+          channelTip.value = '已切换为电脑 + 大屏同时发声：两路各自播放同一首歌，延迟最低'
+        } else {
+          channelTip.value = '已切换为电脑发声'
+        }
+      }).catch(err => {
+        channelTip.value = err?.message || '切换发声渠道失败'
+      })
+    }
+
+    // 电脑输出设备列表与当前选择
+    const mediaDevices = ref([])
+    const mediaDeviceId = ref(appSetting['player.mediaDeviceId'] || 'default')
+    const loadMediaDevices = async() => {
+      let list = []
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices()
+        list = devices
+          .filter(device => device.kind === 'audiooutput')
+          .map((device, index) => ({
+            deviceId: device.deviceId,
+            label: device.label || (device.deviceId === 'default' ? '系统默认' : `输出设备 ${index + 1}`),
+          }))
+      } catch {}
+      if (!list.some(item => item.deviceId === 'default')) list.unshift({ deviceId: 'default', label: '系统默认' })
+      const current = appSetting['player.mediaDeviceId']
+      if (current && !list.some(item => item.deviceId === current)) list.push({ deviceId: current, label: '当前设备（可能已断开）' })
+      mediaDevices.value = list
+    }
+    void loadMediaDevices()
+    navigator.mediaDevices?.addEventListener('devicechange', loadMediaDevices)
+    watch(() => appSetting['player.mediaDeviceId'], val => {
+      mediaDeviceId.value = val
+    })
+    const handleMediaDeviceChange = () => {
+      updateSetting({ 'player.mediaDeviceId': mediaDeviceId.value })
+      channelTip.value = '已切换电脑输出设备'
+    }
 
     const refreshStatus = () => {
       void sendKtvAction('status').then(status => {
@@ -296,6 +366,7 @@ export default {
     onBeforeUnmount(() => {
       if (refreshTimer) clearInterval(refreshTimer)
       window.removeEventListener('keydown', handleKeydown)
+      navigator.mediaDevices?.removeEventListener('devicechange', loadMediaDevices)
     })
 
     return {
@@ -326,6 +397,12 @@ export default {
       statusText,
       vocalModeText,
       cycleVocalMode,
+      playbackOwner,
+      channelTip,
+      setPlaybackOwner,
+      mediaDevices,
+      mediaDeviceId,
+      handleMediaDeviceChange,
     }
   },
 }
@@ -597,5 +674,35 @@ export default {
 .copyTip {
   font-size: 12px;
   opacity: .7;
+}
+.channelState {
+  flex: none;
+  font-size: 12px;
+  opacity: .65;
+}
+.channelActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.deviceRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+}
+.deviceLabel {
+  flex: none;
+  font-size: 12px;
+  opacity: .7;
+}
+.deviceSelect {
+  --selection-width: 220px;
+}
+.channelTip {
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.6;
+  opacity: .65;
 }
 </style>

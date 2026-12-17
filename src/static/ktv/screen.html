@@ -26,6 +26,22 @@
         color: #ffd25a;
         background: rgba(255, 210, 90, 0.12);
       }
+      .stage__sound-device {
+        margin-left: 8px;
+        height: 28px;
+        max-width: 190px;
+        padding: 0 8px;
+        border-radius: 999px;
+        border: 1px solid rgba(255, 255, 255, 0.22);
+        background: rgba(255, 255, 255, 0.06);
+        color: #cfd6ea;
+        font-size: 12px;
+        outline: none;
+        cursor: pointer;
+      }
+      .stage__sound-device option {
+        color: #111;
+      }
     </style>
   </head>
   <body>
@@ -41,6 +57,7 @@
           <span id="host-name">家庭K歌</span>
         </div>
         <button class="stage__sound" id="sound-toggle" type="button" hidden>本屏出声</button>
+        <select class="stage__sound-device" id="sound-device" hidden aria-label="浏览器输出设备"></select>
         <span class="stage__rec" id="rec-indicator" hidden>● 录音中</span>
         <div class="stage__clock" id="clock">--:--</div>
       </header>

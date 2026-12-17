@@ -11,6 +11,8 @@
   var ECHO_EPSILON = 1
   var FAV_KEY = 'lx_ktv_favorites'
   var MAX_FAVORITES = 30
+  var CLIENT_KEY = 'lx_ktv_phone_client_id'
+  var SINK_KEY = 'lx_ktv_phone_sink_id'
   var SOURCE_LABEL = { kw: '酷我', kg: '酷狗', tx: 'QQ', wy: '网易', mg: '咪咕', local: '本地' }
   // 导唱模式下原唱残留占比可选档位（与主进程一致）
   var GUIDE_LEVELS = [0, 0.15, 0.3, 0.5]
@@ -64,6 +66,17 @@
     recordingsLoading: false,
     // 发声方：desktop 桌面播放器 / browser 浏览器
     playbackOwner: 'desktop',
+    // 浏览器发声：本机客户端 id 与 <audio> 播放状态
+    clientId: '',
+    playbackClientId: '',
+    audio: null,
+    audioQueueId: null,
+    audioPendingSeek: 0,
+    audioBlocked: false,
+    audioSeekGuardAt: 0,
+    audioSinkId: '',
+    soundDevicesSupported: false,
+    soundDevices: [],
   }
 
   var dom = {}
@@ -170,6 +183,10 @@
     dom.micMute = $('mic-mute')
     dom.reverbBtns = Array.prototype.slice.call(document.querySelectorAll('[data-reverb]'))
     dom.effectBtns = dom.effectSeg ? Array.prototype.slice.call(dom.effectSeg.querySelectorAll('[data-effect]')) : []
+    dom.outputSeg = $('output-seg')
+    dom.outputDeviceRow = $('output-device-row')
+    dom.outputDevice = $('output-device')
+    dom.outputHint = $('output-hint')
 
     dom.toast = $('toast')
     dom.playButtons = document.querySelectorAll('[data-control="toggle"]')
@@ -540,6 +557,18 @@
         break
       case 'playback':
         app.playbackOwner = (message.data && message.data.owner) || 'desktop'
+        app.playbackClientId = (message.data && message.data.clientId) || ''
+        if (app.snapshot) {
+          app.snapshot.playbackOwner = app.playbackOwner
+          app.snapshot.browserClientId = app.playbackClientId
+          app.snapshot.playUrl = (message.data && message.data.playUrl) || ''
+        }
+        renderOutputControls()
+        renderRecordControl()
+        syncAudio()
+        break
+      case 'action':
+        handlePlaybackAction(message.data)
         break
       case 'score':
         if (message.data && typeof message.data.score === 'number') {
@@ -627,7 +656,9 @@
     if (app.snapshot.reverb) app.reverb = app.snapshot.reverb
     app.recording = !!app.snapshot.recording
     if (app.snapshot.playbackOwner) app.playbackOwner = app.snapshot.playbackOwner
+    app.playbackClientId = app.snapshot.browserClientId || ''
     renderLyricControls()
+    renderOutputControls()
     renderVocalControls()
     renderPitchControl()
     renderMicControls()
@@ -722,6 +753,328 @@
       var btn = dom.reverbBtns[i]
       btn.classList.toggle('is-active', btn.getAttribute('data-reverb') === app.reverb)
     }
+  }
+
+  /* ---------- 发声渠道与浏览器输出设备 ---------- */
+
+  function getOrCreateClientId() {
+    var id = ''
+    try {
+      id = localStorage.getItem(CLIENT_KEY) || ''
+    } catch (e) {}
+    if (!id) {
+      id = 'phone_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8)
+      try {
+        localStorage.setItem(CLIENT_KEY, id)
+      } catch (e) {}
+    }
+    return id
+  }
+
+  function isPhoneBrowserActive() {
+    return app.playbackOwner === 'browser' && !!app.clientId && app.playbackClientId === app.clientId
+  }
+
+  function supportsOutputDeviceSelect() {
+    return typeof HTMLMediaElement !== 'undefined' &&
+      typeof HTMLMediaElement.prototype.setSinkId === 'function' &&
+      !!(navigator.mediaDevices && typeof navigator.mediaDevices.enumerateDevices === 'function')
+  }
+
+  function updateOutputDeviceSelect() {
+    var select = dom.outputDevice
+    if (!select) return
+    var list = [{ deviceId: '', label: '系统默认输出' }].concat(app.soundDevices)
+    var key = list.map(function (item) { return item.deviceId + ':' + item.label }).join('|')
+    if (select.dataset.optionsKey !== key) {
+      select.dataset.optionsKey = key
+      select.innerHTML = ''
+      list.forEach(function (item) {
+        var option = document.createElement('option')
+        option.value = item.deviceId
+        option.textContent = item.label
+        select.appendChild(option)
+      })
+    }
+    select.value = app.audioSinkId || ''
+  }
+
+  function renderOutputControls() {
+    if (!dom.outputSeg) return
+    var owner = app.playbackOwner === 'browser' || app.playbackOwner === 'both' ? app.playbackOwner : 'desktop'
+    var buttons = dom.outputSeg.querySelectorAll('[data-output]')
+    for (var i = 0; i < buttons.length; i++) {
+      buttons[i].classList.toggle('is-active', buttons[i].dataset.output === owner)
+    }
+    var active = isPhoneBrowserActive()
+    if (dom.outputDeviceRow) dom.outputDeviceRow.hidden = !(active && app.soundDevicesSupported)
+    updateOutputDeviceSelect()
+    if (dom.outputHint) {
+      if (owner === 'desktop') {
+        dom.outputHint.textContent = '当前由电脑播放器通过电脑输出设备发声。'
+      } else if (owner === 'both') {
+        dom.outputHint.textContent = '当前电脑与大屏浏览器同时发声（电脑 + 大屏，低延迟）。想只用这台手机出声，选「本机浏览器」。'
+      } else if (active) {
+        dom.outputHint.textContent = '当前由这台手机的浏览器发声，可在上方选择浏览器输出设备。'
+      } else {
+        dom.outputHint.textContent = '当前由大屏浏览器发声；点「本机浏览器」可改由这台手机播放。'
+      }
+    }
+  }
+
+  function applyAudioSinkId(audio) {
+    if (!audio || typeof audio.setSinkId !== 'function') return
+    var sinkId = app.audioSinkId || ''
+    audio.setSinkId(sinkId).catch(function () {
+      if (!sinkId) {
+        toast('浏览器输出设备切换失败')
+        return
+      }
+      app.audioSinkId = ''
+      try { localStorage.removeItem(SINK_KEY) } catch (e) {}
+      audio.setSinkId('').catch(function () {})
+      refreshSoundDevices()
+    })
+  }
+
+  function refreshSoundDevices() {
+    app.soundDevicesSupported = supportsOutputDeviceSelect()
+    if (!app.soundDevicesSupported) {
+      app.soundDevices = []
+      renderOutputControls()
+      return
+    }
+    navigator.mediaDevices.enumerateDevices().then(function (devices) {
+      var list = []
+      devices.forEach(function (device) {
+        if (device.kind !== 'audiooutput') return
+        if (!device.deviceId || device.deviceId === 'default' || device.deviceId === 'communications') return
+        list.push({ deviceId: device.deviceId, label: device.label || ('输出设备 ' + (list.length + 1)) })
+      })
+      app.soundDevices = list
+      if (app.audioSinkId && !list.some(function (item) { return item.deviceId === app.audioSinkId })) {
+        app.audioSinkId = ''
+        try { localStorage.removeItem(SINK_KEY) } catch (e) {}
+        applyAudioSinkId(app.audio)
+      }
+      renderOutputControls()
+    }).catch(function () {
+      app.soundDevices = []
+      renderOutputControls()
+    })
+  }
+
+  function reportProgress(payload) {
+    if (!isPhoneBrowserActive() || !app.token) return
+    var audio = app.audio
+    var body = payload
+    if (!body) {
+      if (!audio) return
+      body = {
+        progress: Number(audio.currentTime) || 0,
+        duration: isFinite(audio.duration) && audio.duration > 0 ? audio.duration : getState().duration || 0,
+        status: audio.paused ? 'paused' : 'playing',
+      }
+    }
+    body.clientId = app.clientId
+    api('/progress', { method: 'POST', body: body }).catch(function () {})
+  }
+
+  function reportProgressBeat() {
+    if (!isPhoneBrowserActive()) return
+    var audio = app.audio
+    if (!audio || !app.audioQueueId || audio.paused) return
+    reportProgress()
+  }
+
+  function ensureAudio() {
+    if (app.audio) return app.audio
+    var audio = new Audio()
+    audio.preload = 'auto'
+    audio.addEventListener('loadedmetadata', function () {
+      if (app.audioPendingSeek > 0) {
+        var target = app.audioPendingSeek
+        app.audioPendingSeek = 0
+        try {
+          if (isFinite(audio.duration) && audio.duration > 0) target = Math.min(target, Math.max(0, audio.duration - 0.2))
+          audio.currentTime = target
+        } catch (e) {}
+      }
+    })
+    audio.addEventListener('ended', function () {
+      reportProgress({ ended: true })
+    })
+    audio.addEventListener('play', function () {
+      app.audioBlocked = false
+    })
+    audio.addEventListener('pause', function () {
+      if (!audio.ended) reportProgress()
+    })
+    audio.addEventListener('error', function () {
+      if (isPhoneBrowserActive()) toast('音频加载失败，请检查网络后重试')
+    })
+    app.audio = audio
+    applyAudioSinkId(audio)
+    return audio
+  }
+
+  function applyAudioVolume(audio, state) {
+    var volume = typeof state.volume === 'number' ? state.volume : 100
+    audio.volume = state.mute ? 0 : Math.max(0, Math.min(1, volume / 100))
+  }
+
+  // 把主机的播放状态/进度同步到本机 <audio>（仅本机浏览器发声时生效）
+  function syncAudio() {
+    renderOutputControls()
+    var snapshot = app.snapshot
+    if (!isPhoneBrowserActive()) {
+      if (app.audio && !app.audio.paused) app.audio.pause()
+      app.audioQueueId = null
+      return
+    }
+    if (!snapshot) return
+    var playUrl = snapshot.playUrl || ''
+    var nowPlaying = snapshot.nowPlaying
+    var queueId = (nowPlaying && nowPlaying.queueId) || ''
+    if (!playUrl) {
+      if (app.audio && !app.audio.paused) app.audio.pause()
+      return
+    }
+    if (!app.token) return
+    var audio = ensureAudio()
+    var state = getState()
+    applyAudioVolume(audio, state)
+    if (app.audioQueueId !== queueId) {
+      app.audioQueueId = queueId
+      app.audioPendingSeek = Number(state.progress) > 1 ? Number(state.progress) : 0
+      audio.src = playUrl + '?k=' + encodeURIComponent(app.token)
+      audio.load()
+    }
+    if (state.status === 'playing') {
+      if (audio.paused) {
+        var promise = audio.play()
+        if (promise && promise.catch) {
+          promise.catch(function () {
+            if (!app.audioBlocked) {
+              app.audioBlocked = true
+              toast('浏览器拦截了播放，请点「本机浏览器」重新开启')
+            }
+          })
+        }
+      }
+    } else if (!audio.paused) {
+      audio.pause()
+    }
+    if (Date.now() - app.audioSeekGuardAt > 1500 && isFinite(audio.duration) && audio.duration > 0) {
+      var target = Number(state.progress) || 0
+      if (Math.abs(audio.currentTime - target) > 2.5) {
+        try { audio.currentTime = Math.max(0, Math.min(audio.duration - 0.2, target)) } catch (e) {}
+      }
+    }
+  }
+
+  function handlePlaybackAction(data) {
+    if (!data || !isPhoneBrowserActive()) return
+    var audio = app.audio
+    if (!audio) return
+    if (data.action === 'play') {
+      if (!audio.src) {
+        syncAudio()
+        return
+      }
+      var promise = audio.play()
+      if (promise && promise.catch) promise.catch(function () {})
+    } else if (data.action === 'pause') {
+      audio.pause()
+    } else if (data.action === 'seek') {
+      var value = Math.max(0, Number(data.value) || 0)
+      app.audioSeekGuardAt = Date.now()
+      try { audio.currentTime = value } catch (e) {}
+      reportProgress()
+    } else if (data.action === 'replay') {
+      app.audioSeekGuardAt = Date.now()
+      try { audio.currentTime = 0 } catch (e) {}
+      var replayPromise = audio.play()
+      if (replayPromise && replayPromise.catch) replayPromise.catch(function () {})
+      reportProgress()
+    }
+  }
+
+  function setOutputChannel(owner) {
+    if (!app.token || !app.snapshot) return
+    if (owner === 'desktop') {
+      if (app.playbackOwner === 'desktop') return
+      app.playbackOwner = 'desktop'
+      app.playbackClientId = ''
+      app.snapshot.playbackOwner = 'desktop'
+      app.snapshot.browserClientId = ''
+      app.snapshot.playUrl = ''
+      syncAudio()
+      renderRecordControl()
+      api('/playback', { method: 'POST', body: { owner: 'desktop' } }).then(function () {
+        toast('已切换为电脑发声')
+      }).catch(function (err) {
+        toast(err.message || '切换失败')
+        refreshSession().catch(function () {})
+      })
+      return
+    }
+    // 电脑 + 大屏同时发声：本机不出声，只负责下发切换
+    if (owner === 'both') {
+      if (app.playbackOwner === 'both') return
+      if (app.audio && !app.audio.paused) app.audio.pause()
+      app.audioQueueId = null
+      app.playbackOwner = 'both'
+      app.playbackClientId = ''
+      app.snapshot.playbackOwner = 'both'
+      app.snapshot.browserClientId = ''
+      app.snapshot.playUrl = ''
+      syncAudio()
+      renderRecordControl()
+      api('/playback', { method: 'POST', body: { owner: 'both' } }).then(function () {
+        toast('已切换为电脑 + 大屏同时发声')
+      }).catch(function (err) {
+        toast(err.message || '切换失败')
+        refreshSession().catch(function () {})
+      })
+      return
+    }
+    if (owner !== 'browser' || isPhoneBrowserActive()) return
+    var snapshot = app.snapshot
+    var audio = ensureAudio()
+    var state = getState()
+    applyAudioVolume(audio, state)
+    var nowPlaying = snapshot.nowPlaying
+    var queueId = (nowPlaying && nowPlaying.queueId) || ''
+    app.playbackOwner = 'browser'
+    app.playbackClientId = app.clientId
+    snapshot.playbackOwner = 'browser'
+    snapshot.browserClientId = app.clientId
+    snapshot.playUrl = queueId ? ('/ktv/audio/' + encodeURIComponent(queueId)) : ''
+    if (queueId) {
+      app.audioQueueId = queueId
+      app.audioPendingSeek = Number(state.progress) > 1 ? Number(state.progress) : 0
+      audio.src = snapshot.playUrl + '?k=' + encodeURIComponent(app.token)
+      audio.load()
+      var promise = audio.play()
+      if (promise && promise.catch) promise.catch(function () { app.audioBlocked = true })
+    }
+    renderOutputControls()
+    renderRecordControl()
+    api('/playback', { method: 'POST', body: { owner: 'browser', clientId: app.clientId } }).then(function () {
+      toast(queueId ? '已切换为这台手机浏览器发声' : '已切换为浏览器发声，下一首将在这台手机播放')
+    }).catch(function (err) {
+      if (app.audio) app.audio.pause()
+      app.audioQueueId = null
+      app.playbackOwner = 'desktop'
+      app.playbackClientId = ''
+      snapshot.playbackOwner = 'desktop'
+      snapshot.browserClientId = ''
+      snapshot.playUrl = ''
+      syncAudio()
+      renderRecordControl()
+      toast(err.message || '切换失败')
+    })
   }
 
   /* ---------- 录音（只存在电脑上；仅桌面发声模式可用） ---------- */
@@ -917,6 +1270,7 @@
       dom.volumeInput.value = String(volume)
       dom.volumeVal.textContent = String(volume)
     }
+    syncAudio()
   }
 
   function emptyBlock(icon, text) {
@@ -1384,6 +1738,25 @@
       else updateSearchStatus()
     })
 
+    if (dom.outputSeg) {
+      dom.outputSeg.addEventListener('click', function (event) {
+        var target = event.target
+        while (target && target !== dom.outputSeg && !target.dataset.output) target = target.parentNode
+        if (!target || !target.dataset || !target.dataset.output) return
+        setOutputChannel(target.dataset.output)
+      })
+    }
+    if (dom.outputDevice) {
+      dom.outputDevice.addEventListener('change', function () {
+        app.audioSinkId = dom.outputDevice.value || ''
+        try {
+          if (app.audioSinkId) localStorage.setItem(SINK_KEY, app.audioSinkId)
+          else localStorage.removeItem(SINK_KEY)
+        } catch (e) {}
+        applyAudioSinkId(app.audio)
+      })
+    }
+
     dom.btnRemote.addEventListener('click', openSheet)
     dom.sheetClose.addEventListener('click', function () { closeSheet() })
     dom.sheetMask.addEventListener('click', function () { closeSheet() })
@@ -1596,11 +1969,20 @@
 
   function init() {
     cacheDom()
+    app.clientId = getOrCreateClientId()
+    try {
+      app.audioSinkId = localStorage.getItem(SINK_KEY) || ''
+    } catch (e) {}
     loadFavorites()
     buildAzBar()
     bindEvents()
     renderFavorites()
     setTab('search')
+    refreshSoundDevices()
+    if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+      navigator.mediaDevices.addEventListener('devicechange', refreshSoundDevices)
+    }
+    setInterval(reportProgressBeat, 1000)
     app.ticket = getTicketFromUrl()
     app.nickname = localStorage.getItem(NICKNAME_KEY) || ''
     var savedToken = localStorage.getItem(TOKEN_KEY)

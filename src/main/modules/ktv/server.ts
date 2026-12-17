@@ -209,7 +209,7 @@ const handleSessionUpdate = (snapshot: LX.Ktv.SessionSnapshot) => {
   broadcast({ type: 'pitch', data: { semitones: snapshot.pitch } })
   broadcast({ type: 'mic', data: { volume: snapshot.micVolume, muted: snapshot.micMuted, musicVolume: snapshot.musicVolume } })
   broadcast({ type: 'reverb', data: { preset: snapshot.reverb } })
-  broadcast({ type: 'playback', data: { owner: snapshot.playbackOwner, playUrl: snapshot.playUrl } })
+  broadcast({ type: 'playback', data: { owner: snapshot.playbackOwner, clientId: snapshot.browserClientId, playUrl: snapshot.playUrl } })
   broadcast({ type: 'recording', data: { recording: snapshot.recording } })
   broadcast({ type: 'score', data: snapshot.lastScore })
   sendEvent(KTV_RENDERER_EVENT_NAME.status, snapshot)
@@ -339,6 +339,7 @@ const routeApi = async(req: http.IncomingMessage, res: http.ServerResponse, url:
     try {
       if (!hotCache || Date.now() - hotCache.at > HOT_CACHE_TTL) {
         const list = await request<LX.Music.MusicInfo[]>('hot', {}, 30000)
+        // eslint-disable-next-line require-atomic-updates
         hotCache = { at: Date.now(), list: list ?? [] }
         songs.addSongs(hotCache.list)
       }
@@ -505,7 +506,7 @@ const routeApi = async(req: http.IncomingMessage, res: http.ServerResponse, url:
       sendJson(res, 400, { ok: false, message: err.message })
       return
     }
-    const result = session.setPlaybackOwner(body?.owner)
+    const result = session.setPlaybackOwner(body?.owner, body?.clientId)
     sendJson(res, result.ok ? 200 : 400, result)
     return
   }
@@ -564,8 +565,11 @@ const proxyMusicStream = async(req: http.IncomingMessage, res: http.ServerRespon
     sendText(res, 502, `音频源返回 ${upstream.status}`)
     return
   }
+  // 部分音源返回 application/octet-stream 等非音频类型，严格浏览器会拒绝解码，统一兜底为 audio/mpeg
+  const upstreamType = upstream.headers.get('content-type') ?? ''
+  const contentType = /^(audio|video)\//i.test(upstreamType) ? upstreamType : 'audio/mpeg'
   const head: Record<string, string> = {
-    'Content-Type': upstream.headers.get('content-type') ?? 'audio/mpeg',
+    'Content-Type': contentType,
     'Accept-Ranges': 'bytes',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
@@ -604,7 +608,7 @@ const serveRecording = (req: http.IncomingMessage, res: http.ServerResponse, id:
   if (typeof range == 'string') {
     const match = /bytes=(\d*)-(\d*)/.exec(range)
     let start = match ? Number(match[1] || 0) : 0
-    let end = match && match[2] ? Number(match[2]) : stat.size - 1
+    let end = match?.[2] ? Number(match[2]) : stat.size - 1
     if (Number.isNaN(start) || start < 0) start = 0
     if (Number.isNaN(end) || end >= stat.size) end = stat.size - 1
     if (start > end) {

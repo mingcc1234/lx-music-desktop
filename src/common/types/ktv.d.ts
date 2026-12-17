@@ -50,8 +50,8 @@ declare namespace LX {
     // 气氛音效：掌声 / 喝彩 / 嘘声
     type EffectKind = 'applause' | 'cheer' | 'boo'
 
-    // 发声方：桌面端播放器（默认）/ 浏览器端 &lt;audio&gt;
-    type PlaybackOwner = 'desktop' | 'browser'
+    // 发声方：桌面端播放器 / 浏览器端 &lt;audio&gt; / 两者同时发声
+    type PlaybackOwner = 'desktop' | 'browser' | 'both'
 
     interface SessionSnapshot {
       sessionId: string
@@ -75,9 +75,11 @@ declare namespace LX {
       musicVolume: number
       // 麦克风混响预设
       reverb: ReverbPreset
-      // 发声方（模式 A 桌面 / 模式 B 浏览器）
+      // 发声方（桌面 / 浏览器 / 同时）
       playbackOwner: PlaybackOwner
-      // 模式 B 下当前歌曲的浏览器播放地址（相对路径，无则为空）
+      // 浏览器发声中实际承担播放的客户端 id；为空时由大屏页默认播放
+      browserClientId: string
+      // 浏览器发声时当前歌曲的浏览器播放地址（相对路径，无则为空）
       playUrl: string
       // 是否正在录音
       recording: boolean
@@ -170,7 +172,7 @@ declare namespace LX {
     | Action<'effect', { kind: EffectKind }>
     | Action<'spectrum', { data: number[] }>
     | Action<'pitch', { freq: number, rms: number }>
-    | Action<'setPlaybackOwner', { owner: PlaybackOwner }>
+    | Action<'setPlaybackOwner', { owner: PlaybackOwner, clientId?: string }>
     | Action<'recording', { start: boolean }>
     | Action<'recordingSave', { musicInfo: LX.Music.MusicInfo, duration: number, buffer: ArrayBuffer }>
     | Action<'recordings'>

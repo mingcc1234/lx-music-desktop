@@ -233,6 +233,22 @@
         <span class="volume__val" id="volume-val">100</span>
       </div>
 
+      <div class="output-ctrl">
+        <div class="vocal-ctrl__row">
+          <span class="vocal-ctrl__label">发声渠道</span>
+          <div class="seg seg--fill" id="output-seg">
+            <button class="seg__btn is-active" type="button" data-output="desktop">电脑</button>
+            <button class="seg__btn" type="button" data-output="both">同时</button>
+            <button class="seg__btn" type="button" data-output="browser">本机浏览器</button>
+          </div>
+        </div>
+        <div class="vocal-ctrl__row" id="output-device-row" hidden>
+          <span class="vocal-ctrl__label">输出设备</span>
+          <select id="output-device" class="output-ctrl__select" aria-label="浏览器输出设备"></select>
+        </div>
+        <p class="vocal-ctrl__hint" id="output-hint">电脑发声：用电脑输出设备播放；本机浏览器：用这台手机的浏览器播放伴奏。</p>
+      </div>
+
       <div class="lyric-ctrl">
         <div class="lyric-ctrl__row">
           <span class="lyric-ctrl__label">歌词字号</span>

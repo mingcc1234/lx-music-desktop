@@ -7,6 +7,19 @@ dd.gap-top
     .p.gap-top
       base-checkbox(id="setting_ktv_bind_lan" :model-value="appSetting['ktv.bindLan']" :label="$t('setting__ktv_bind_lan')" @update:model-value="updateSetting({ 'ktv.bindLan': $event })")
     .p.gap-top
+      .p.small {{ $t('setting__ktv_playback_channel') }}
+      div
+        base-btn.gap-left(min :outline="playbackOwner !== 'desktop'" :disabled="!ktv.status.status" @click="setPlaybackOwner('desktop')") {{ $t('setting__ktv_playback_channel_desktop') }}
+        base-btn.gap-left(min :outline="playbackOwner !== 'both'" :disabled="!ktv.status.status" @click="setPlaybackOwner('both')") {{ $t('setting__ktv_playback_channel_both') }}
+        base-btn.gap-left(min :outline="playbackOwner !== 'browser'" :disabled="!ktv.status.status" @click="setPlaybackOwner('browser')") {{ $t('setting__ktv_playback_channel_browser') }}
+      .p.small(v-if="!ktv.status.status") {{ $t('setting__ktv_playback_channel_disabled') }}
+      .p.small {{ $t('setting__ktv_playback_channel_hint') }}
+    .p.gap-top(v-if="playbackOwner !== 'browser'")
+      .p.small {{ $t('setting__ktv_output_device') }}
+      div
+        base-selection.gap-left(v-model="mediaDeviceId" :class="$style.deviceSelect" :list="mediaDevices" item-key="deviceId" item-name="label" @change="handleMediaDeviceChange")
+    .p.small(v-else) {{ $t('setting__ktv_browser_device_hint') }}
+    .p.gap-top
       base-checkbox(id="setting_ktv_require_invite" :model-value="appSetting['ktv.requireInvite']" :label="$t('setting__ktv_require_invite')" @update:model-value="updateSetting({ 'ktv.requireInvite': $event })")
     .p.small {{ $t('setting__ktv_require_invite_tip') }}
     .p.gap-top
@@ -51,6 +64,7 @@ import { ktv } from '@renderer/store/ktv'
 import { appSetting, updateSetting } from '@renderer/store/setting'
 import { debounce } from '@common/utils'
 import { useRouter } from '@common/utils/vueRouter'
+import { sendKtvAction } from '@renderer/utils/ipc'
 
 export default {
   name: 'SettingKTV',
@@ -84,8 +98,53 @@ export default {
     }
     void getMicDevices()
     navigator.mediaDevices.addEventListener('devicechange', getMicDevices)
+
+    // 发声渠道与电脑输出设备
+    const playbackOwner = computed(() => ktv.session?.playbackOwner ?? 'desktop')
+    const refreshSession = () => {
+      if (!ktv.status.status) return
+      void sendKtvAction('session').then(session => {
+        if (session) ktv.session = session
+      }).catch(() => {})
+    }
+    refreshSession()
+    watch(() => ktv.status.status, running => {
+      if (running) refreshSession()
+    })
+    const setPlaybackOwner = (owner) => {
+      if (!ktv.status.status) return
+      void sendKtvAction('setPlaybackOwner', { owner }).catch(() => {})
+    }
+    const mediaDevices = ref([])
+    const mediaDeviceId = ref(appSetting['player.mediaDeviceId'] || 'default')
+    const loadOutputDevices = async() => {
+      let list = []
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices()
+        list = devices
+          .filter(device => device.kind === 'audiooutput')
+          .map((device, index) => ({
+            deviceId: device.deviceId,
+            label: device.label || (device.deviceId === 'default' ? '系统默认' : `输出设备 ${index + 1}`),
+          }))
+      } catch {}
+      if (!list.some(item => item.deviceId === 'default')) list.unshift({ deviceId: 'default', label: '系统默认' })
+      const current = appSetting['player.mediaDeviceId']
+      if (current && !list.some(item => item.deviceId === current)) list.push({ deviceId: current, label: '当前设备（可能已断开）' })
+      mediaDevices.value = list
+    }
+    void loadOutputDevices()
+    navigator.mediaDevices.addEventListener('devicechange', loadOutputDevices)
+    watch(() => appSetting['player.mediaDeviceId'], val => {
+      mediaDeviceId.value = val
+    })
+    const handleMediaDeviceChange = () => {
+      updateSetting({ 'player.mediaDeviceId': mediaDeviceId.value })
+    }
+
     onBeforeUnmount(() => {
       navigator.mediaDevices.removeEventListener('devicechange', getMicDevices)
+      navigator.mediaDevices.removeEventListener('devicechange', loadOutputDevices)
     })
 
     const setMicDeviceId = (deviceId) => {
@@ -117,6 +176,11 @@ export default {
       micDevices,
       micDeviceId,
       setMicDeviceId,
+      playbackOwner,
+      setPlaybackOwner,
+      mediaDevices,
+      mediaDeviceId,
+      handleMediaDeviceChange,
     }
   },
 }

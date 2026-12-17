@@ -1481,6 +1481,42 @@ em {
   padding: 0 6px;
 }
 
+/* ---------- 发声渠道 ---------- */
+
+.output-ctrl {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  display: grid;
+  gap: 10px;
+}
+
+.output-ctrl .vocal-ctrl__row .vocal-ctrl__label {
+  flex: none;
+}
+
+.output-ctrl .seg {
+  flex: 1;
+}
+
+.output-ctrl__select {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+  outline: none;
+}
+
+.output-ctrl__select option {
+  color: #111;
+}
+
 /* ---------- 气氛音效 ---------- */
 
 .effect-ctrl {

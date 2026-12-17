@@ -3,6 +3,8 @@ interface HTMLAudioElementChrome extends HTMLAudioElement {
 }
 let audio: HTMLAudioElementChrome | null = null
 let audioContext: AudioContext
+// 当前输出设备 id（K歌/音效启用 WebAudio 时需同步设置到 AudioContext）
+let outputDeviceId = 'default'
 let mediaSource: MediaElementAudioSourceNode
 let analyser: AnalyserNode
 // https://developer.mozilla.org/en-US/docs/Web/API/BaseAudioContext
@@ -201,6 +203,13 @@ const initAdvancedAudioFeatures = () => {
   convolverDynamicsCompressor.connect(panner)
   panner.connect(gainNode)
   gainNode.connect(audioContext.destination)
+
+  // WebAudio 启用前已选过输出设备时，把当前设备同步到 AudioContext
+  if (outputDeviceId && outputDeviceId != 'default' && hasAudioContextSinkSupport()) {
+    void (audioContext as AudioContext & { setSinkId: (id: string) => Promise<void> }).setSinkId(outputDeviceId).catch((err) => {
+      console.error('Set audio context sink failed:', err)
+    })
+  }
 
   // 音频输出设备改变时刷新 audio node 连接
   window.app_event.on('playerDeviceChanged', handleMediaListChange)
@@ -522,7 +531,7 @@ export const resetKtvVocalMode = () => {
 /* ---------- K歌：麦克风输入与伴奏音量 ---------- */
 
 const micReverbBufferCache = new Map<string, AudioBuffer>()
-const loadMicConvolverBuffer = (name: string) => new Promise<AudioBuffer>((resolve, reject) => {
+const loadMicConvolverBuffer = async(name: string) => new Promise<AudioBuffer>((resolve, reject) => {
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const path = require('@renderer/assets/medias/filters/' + name) as string
   const cached = micReverbBufferCache.get(path)
@@ -541,7 +550,7 @@ const loadMicConvolverBuffer = (name: string) => new Promise<AudioBuffer>((resol
       reject(error instanceof Error ? error : new Error('decodeAudioData error'))
     })
   }
-  request.onerror = () => reject(new Error('XHR error'))
+  request.onerror = () => { reject(new Error('XHR error')) }
   request.send()
 })
 
@@ -622,7 +631,7 @@ export const startMic = async(deviceId?: string): Promise<boolean> => {
   destroyMicChain()
   micDeviceId = id
   try {
-    micStream = await navigator.mediaDevices.getUserMedia({
+    const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         deviceId: id ? { exact: id } : undefined,
         // 演唱场景关闭三件套，避免人声被削弱、自动增益拉扯音量
@@ -631,8 +640,11 @@ export const startMic = async(deviceId?: string): Promise<boolean> => {
         autoGainControl: false,
       },
     })
+    // eslint-disable-next-line require-atomic-updates
+    micStream = stream
   } catch (err) {
     console.error('Get microphone failed:', err)
+    // eslint-disable-next-line require-atomic-updates
     micStream = null
     return false
   }
@@ -771,8 +783,21 @@ export const setCurrentTime = (time: number) => {
   if (audio) audio.currentTime = time
 }
 
+// WebAudio 是否支持切换输出设备（Chromium 110+ 支持 AudioContext.setSinkId）
+export const hasAudioContextSinkSupport = (): boolean => {
+  if (!audioContext) return false
+  return typeof (audioContext as AudioContext & { setSinkId?: (id: string) => Promise<void> }).setSinkId == 'function'
+}
+
 export const setMediaDeviceId = async(mediaDeviceId: string): Promise<void> => {
   if (!audio) return
+  outputDeviceId = mediaDeviceId
+  // 启用 K歌/音效后音频经 WebAudio 输出，需把输出设备设置到 AudioContext 上才生效
+  if (hasAudioContextSinkSupport()) {
+    await (audioContext as AudioContext & { setSinkId: (id: string) => Promise<void> }).setSinkId(mediaDeviceId)
+    await audio.setSinkId(mediaDeviceId).catch(() => {})
+    return
+  }
   return audio.setSinkId(mediaDeviceId)
 }
 
@@ -904,7 +929,7 @@ let ktvRecordStartedAt = 0
 let ktvRecordMime = 'audio/webm'
 let ktvRecordResolve: ((result: { buffer: ArrayBuffer, duration: number } | null) => void) | null = null
 // 上一首录音尚在收尾时，把新一首的开录请求挂起，避免丢录
-let ktvRecordWaiters: (() => void)[] = []
+let ktvRecordWaiters: Array<() => void> = []
 let ktvRecordStartQueued = false
 
 export const startKtvRecording = (): boolean => {
@@ -947,11 +972,11 @@ export const startKtvRecording = (): boolean => {
         // 收尾完成后再处理排队中的开录请求
         const waiters = ktvRecordWaiters
         ktvRecordWaiters = []
-        waiters.forEach(cb => cb())
+        waiters.forEach(cb => { cb() })
       }
       void blob.arrayBuffer()
-        .then(buffer => finish({ buffer, duration }))
-        .catch(() => finish(null))
+        .then(buffer => { finish({ buffer, duration }) })
+        .catch(() => { finish(null) })
     })
     recorder.start(1000)
     ktvRecorder = recorder
@@ -963,7 +988,7 @@ export const startKtvRecording = (): boolean => {
   }
 }
 
-export const stopKtvRecording = (): Promise<{ buffer: ArrayBuffer, duration: number } | null> => new Promise((resolve) => {
+export const stopKtvRecording = async(): Promise<{ buffer: ArrayBuffer, duration: number } | null> => new Promise((resolve) => {
   if (!ktvRecorder) {
     resolve(null)
     return
@@ -1001,7 +1026,8 @@ const detachPitchDetect = () => {
 }
 
 const attachPitchDetect = () => {
-  if (pitchDetectNode || pitchDetectLoadStatus == 'loading' || !micGainNode) return
+  if (pitchDetectNode) return
+  if (pitchDetectLoadStatus == 'loading' || !micGainNode) return
   if (!audioContext) return
   pitchDetectLoadStatus = 'loading'
   void audioContext.audioWorklet.addModule(new URL(

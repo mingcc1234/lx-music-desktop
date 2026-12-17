@@ -38,6 +38,8 @@ const EFFECT_COOLDOWN = 1000
 let lastEffectAt = 0
 // 发声方（模式 A 桌面 / 模式 B 浏览器）
 let playbackOwner: LX.Ktv.PlaybackOwner = 'desktop'
+// 浏览器发声模式下实际出声的浏览器客户端（大屏 / 手机）；为空时由大屏页默认出声
+let browserClientId = ''
 // 浏览器端当前播放地址（模式 B）
 let playUrl = ''
 // 模式 B：由大屏浏览器 <audio> 播放并上报的进度/状态
@@ -61,11 +63,27 @@ export const playEffect = (kind: LX.Ktv.EffectKind): { ok: boolean, message: str
   return { ok: true, message: 'ok' }
 }
 
-export const setPlaybackOwner = (owner: LX.Ktv.PlaybackOwner): { ok: boolean, message: string } => {
-  if (owner != 'desktop' && owner != 'browser') return { ok: false, message: '发声模式无效' }
-  if (owner == playbackOwner) return { ok: true, message: 'ok' }
+export const setPlaybackOwner = (owner: LX.Ktv.PlaybackOwner, clientId?: string): { ok: boolean, message: string } => {
+  if (owner != 'desktop' && owner != 'browser' && owner != 'both') return { ok: false, message: '发声模式无效' }
+  const nextClientId = typeof clientId == 'string' ? clientId.trim().slice(0, 64) : ''
+  if (owner == playbackOwner) {
+    // 浏览器/同时发声：允许切换实际出声的浏览器客户端（大屏 / 手机）
+    if (owner != 'desktop' && nextClientId && nextClientId != browserClientId) {
+      browserClientId = nextClientId
+      stateRevision++
+      scheduleUpdate()
+    }
+    return { ok: true, message: 'ok' }
+  }
+  const prevOwner = playbackOwner
   playbackOwner = owner
-  playUrl = owner == 'browser' ? getPlayUrl() : ''
+  if (owner == 'desktop') {
+    browserClientId = ''
+    playUrl = ''
+  } else {
+    if (nextClientId) browserClientId = nextClientId
+    playUrl = getPlayUrl()
+  }
   if (owner == 'browser') {
     // 模式 B：接手主机当前的播放进度，主机停止发声，交给浏览器 <audio>
     const host = global.lx.player_status
@@ -76,10 +94,12 @@ export const setPlaybackOwner = (owner: LX.Ktv.PlaybackOwner): { ok: boolean, me
     }
     void request('stop').catch(() => {})
   } else {
-    // 切回模式 A：从浏览器当前进度继续交给主机播放器
+    // 桌面/同时发声：状态与进度以主机播放器为准，浏览器 <audio> 只做跟随
     const progress = browserState.progress
+    const needResume = prevOwner == 'browser'
     browserState = { status: 'stoped', progress: 0, duration: 0 }
-    if (nowPlaying) {
+    if (needResume && nowPlaying) {
+      // 从浏览器发声切回来：主机按浏览器当前进度续播，避免从头开始
       void request('play', { musicInfo: nowPlaying.musicInfo, queueId: nowPlaying.queueId }).then(() => {
         if (progress > 1) setTimeout(() => { sendControl('seek', progress) }, 500)
       }).catch(() => {})
@@ -95,7 +115,7 @@ const getPlayUrl = () => (nowPlaying ? `/ktv/audio/${encodeURIComponent(nowPlayi
 // 取歌曲封面：不同音源字段位置不同（在线歌曲在 meta.picUrl）
 const getCoverUrl = (musicInfo: LX.Music.MusicInfo) => {
   const info = musicInfo as unknown as { picUrl?: string, meta?: { picUrl?: string } }
-  return info.picUrl || info.meta?.picUrl || ''
+  return [info.picUrl, info.meta?.picUrl].find(url => !!url) ?? ''
 }
 
 // 把「03:55」格式的时长解析成秒
@@ -106,7 +126,8 @@ const parseInterval = (interval?: string | null) => {
   return parts.reduce((total, part) => total * 60 + part, 0)
 }
 
-export const isBrowserOwner = () => playbackOwner == 'browser'
+// 浏览器是否参与发声（浏览器发声 / 同时发声）
+export const isBrowserOwner = () => playbackOwner != 'desktop'
 
 export const getRecordingState = () => recording
 export const setRecordingState = (value: boolean) => {
@@ -114,9 +135,9 @@ export const setRecordingState = (value: boolean) => {
   scheduleUpdate()
 }
 
-// 录音开关：仅桌面发声模式可录
+// 录音开关：仅主机发声（桌面 / 同时）时可录
 export const setRecording = (start: boolean): { ok: boolean, message: string } => {
-  if (start && playbackOwner != 'desktop') return { ok: false, message: '浏览器发声模式下不支持录音' }
+  if (start && playbackOwner == 'browser') return { ok: false, message: '浏览器发声模式下不支持录音' }
   if (start == recording) return { ok: true, message: 'ok' }
   recording = start
   scheduleUpdate()
@@ -230,7 +251,7 @@ export const getSnapshot = (): LX.Ktv.SessionSnapshot => ({
   guests: [...guests],
   state: getState(),
   lyric: { ...lyric },
-  countdown: global.lx.appSetting['ktv.countdown'] !== false,
+  countdown: global.lx.appSetting['ktv.countdown'] ?? true,
   vocalMode,
   guideLevel,
   pitch,
@@ -239,7 +260,8 @@ export const getSnapshot = (): LX.Ktv.SessionSnapshot => ({
   musicVolume,
   reverb,
   playbackOwner,
-  playUrl: playbackOwner == 'browser' ? getPlayUrl() : '',
+  browserClientId: playbackOwner == 'desktop' ? '' : browserClientId,
+  playUrl: playbackOwner == 'desktop' ? '' : getPlayUrl(),
   recording,
   lastScore,
 })
@@ -321,11 +343,11 @@ export interface QueueAddResult {
 }
 
 // 入队后异步预取播放地址，失败则标记为不可用；开唱前会自动跳过
-const precheckItem = async (item: LX.Ktv.QueueItem) => {
+const precheckItem = async(item: LX.Ktv.QueueItem) => {
   let available = true
   try {
     const result = await request<{ available: boolean }>('precheck', { musicInfo: item.musicInfo }, 12000)
-    available = result?.available !== false
+    available = result?.available ?? true
   } catch {
     // 渲染进程未就绪等异常不判定为不可用，避免误伤
     return
@@ -677,8 +699,12 @@ export const reportBrowserProgress = (input: {
   duration?: unknown
   status?: unknown
   ended?: unknown
+  clientId?: unknown
 }): { ok: boolean, message: string } => {
   if (playbackOwner != 'browser') return { ok: false, message: '当前不是浏览器发声模式' }
+  const clientId = typeof input?.clientId == 'string' ? input.clientId : ''
+  // 指定了实际出声端时，只接受该客户端上报的进度，避免多端同时播放互相覆盖
+  if (browserClientId && clientId != browserClientId) return { ok: false, message: '当前不是你的浏览器在发声' }
   if (input?.ended === true) {
     handleEnded()
     return { ok: true, message: 'ok' }
@@ -714,6 +740,7 @@ export const resetSession = () => {
   musicVolume = 1
   reverb = 'off'
   playbackOwner = 'desktop'
+  browserClientId = ''
   playUrl = ''
   browserState = { status: 'stoped', progress: 0, duration: 0 }
   recording = false

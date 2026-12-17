@@ -52,8 +52,9 @@ const parseWords = (content: string, lineStart: number): LX.Ktv.LyricWord[] => {
 }
 
 export const buildLyricPayload = (raw: LX.Ktv.RawLyricInfo | null | undefined, queueId: string | null, musicInfoId: string | null): LX.Ktv.LyricPayload => {
-  const hasLxlyric = typeof raw?.lxlyric == 'string' && /<\d+,\d+>/.test(raw.lxlyric)
-  const source = hasLxlyric ? raw!.lxlyric! : (raw?.lyric ?? '')
+  const lxlyric = typeof raw?.lxlyric == 'string' && /<\d+,\d+>/.test(raw.lxlyric) ? raw.lxlyric : ''
+  const hasLxlyric = !!lxlyric
+  const source = hasLxlyric ? lxlyric : (raw?.lyric ?? '')
   const lines: LX.Ktv.LyricLine[] = parseTimedLines(source).map(({ start, content, raw }) => ({
     start,
     end: 0,
@@ -65,7 +66,7 @@ export const buildLyricPayload = (raw: LX.Ktv.RawLyricInfo | null | undefined, q
     const line = lines[index]
     const nextStart = lines[index + 1]?.start
     const lastWord = line.words.length ? line.words[line.words.length - 1] : null
-    let end = lastWord?.end || line.start + 4000
+    let end = lastWord?.end ? lastWord.end : line.start + 4000
     // 歌词行尾不能超过下一行的开始时间，否则高亮会多停留
     if (nextStart != null && nextStart > line.start && end > nextStart) end = nextStart
     if (end <= line.start) end = nextStart != null && nextStart > line.start ? nextStart : line.start + 4000

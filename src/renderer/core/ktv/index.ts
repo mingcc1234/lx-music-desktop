@@ -101,6 +101,13 @@ const handleRequest = async(request: LX.Ktv.BridgeRequest) => {
         resetKtvVocalMode()
         setPitchShifter(Number(appSetting['player.soundEffect.pitchShifter.playbackRate']) || 1)
         return { ok: true, data: true }
+      // 浏览器发声：主进程反向代理需要歌曲的原始播放地址
+      case 'getUrl': {
+        const musicInfo = request.params?.musicInfo
+        if (!musicInfo?.id) return { ok: false, message: '歌曲信息不完整' }
+        const url = await getMusicUrl({ musicInfo })
+        return { ok: true, data: url }
+      }
       // 气氛音效：在主机侧独立播放，不进入 KTV 混音图
       case 'effect':
         playKtvEffect(request.params?.kind)
