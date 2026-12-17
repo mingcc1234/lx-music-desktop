@@ -180,6 +180,7 @@
     "message2call": "^0.1.3",
     "music-metadata": "^13.0.2",
     "needle": "github:lyswhut/needle#93299ac841b7e9a9f82ca7279b88aaaeda404060",
+    "onnxruntime-node": "^1.31.1",
     "qrcode-generator": "^2.0.4",
     "sortablejs": "^1.15.7",
     "tunnel": "^0.0.6",

@@ -157,6 +157,7 @@ const modules = {
     response: 'response',
     ended: 'ended',
     status: 'status',
+    stem: 'stem',
   },
   winLyric: {
     close: 'close',

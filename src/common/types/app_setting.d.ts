@@ -727,6 +727,16 @@ declare global {
       'ktv.scoring': boolean
 
       /**
+       * K歌发声渠道：desktop 仅电脑 / browser 仅大屏浏览器 / both 电脑 + 大屏同时
+       */
+      'ktv.playbackOwner': 'desktop' | 'browser' | 'both'
+
+      /**
+       * K歌伴奏分轨缓存上限（GB），超过上限时自动淘汰最早生成的缓存
+       */
+      'ktv.cacheMaxSize': number
+
+      /**
        * 是否在离开搜索界面时自动清空搜索框
        */
       'odc.isAutoClearSearchInput': boolean

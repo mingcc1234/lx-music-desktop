@@ -1,16 +1,25 @@
+import { app } from 'electron'
 import { mainHandle, mainOn } from '@common/mainIpc'
 import { KTV_RENDERER_EVENT_NAME } from '@common/ipcNames'
 import { handleResponse } from './bridge'
-import { startServer, stopServer, getStatus, sendSpectrum, sendPitch } from './server'
+import { startServer, stopServer, getStatus, sendSpectrum, sendPitch, notifyRecordingsChanged } from './server'
 import { diagnose } from './diagnose'
 import * as session from './session'
 import * as recordings from './recordings'
+import * as stems from './stems'
+import * as songs from './songs'
 
 let isRegistered = false
 
 export default () => {
   if (isRegistered) return
   isRegistered = true
+  session.initPlaybackOwner()
+  // 退出前落盘，确保队列/配置项与已缓存歌曲列表完整保存
+  app.on('before-quit', () => {
+    session.flushPersist()
+    songs.flush()
+  })
 
   mainHandle<LX.Ktv.Actions, any>(KTV_RENDERER_EVENT_NAME.action, async({ params }) => {
     switch (params.action) {
@@ -22,6 +31,13 @@ export default () => {
         return getStatus()
       case 'session':
         return session.getSnapshot()
+      case 'songs': {
+        // 先取列表（会顺带加载持久化收藏），再取版本号，避免首次返回的版本号落后
+        const list = songs.getAll()
+        return { revision: songs.getRevision(), list }
+      }
+      case 'songsRevision':
+        return songs.getRevision()
       case 'diagnose':
         return diagnose(getStatus())
       case 'queueRemove':
@@ -30,10 +46,16 @@ export default () => {
         return session.moveToTop(params.data.queueId)
       case 'queueClear':
         return session.clearQueue()
-      case 'queueAdd':
-        return session.addToQueue(params.data.musicInfo, params.data.requestedBy ?? '电脑端')
-      case 'queueReplace':
-        return session.replaceOldestAndAdd(params.data.musicInfo, params.data.requestedBy ?? '电脑端')
+      case 'queueAdd': {
+        const result = session.addToQueue(params.data.musicInfo, params.data.requestedBy ?? '电脑端')
+        if (result.ok) songs.addSong(params.data.musicInfo)
+        return result
+      }
+      case 'queueReplace': {
+        const result = session.replaceOldestAndAdd(params.data.musicInfo, params.data.requestedBy ?? '电脑端')
+        if (result.ok) songs.addSong(params.data.musicInfo)
+        return result
+      }
       case 'control':
         return session.control(params.data.action, params.data.value)
       case 'effect':
@@ -53,6 +75,7 @@ export default () => {
           { musicInfo: params.data.musicInfo, duration: params.data.duration },
           Buffer.from(params.data.buffer),
         )
+        if (saved) notifyRecordingsChanged()
         return saved ? { ok: true, message: '录音已保存', data: saved } : { ok: false, message: '录音保存失败' }
       }
       case 'recordings':
@@ -65,6 +88,33 @@ export default () => {
         return session.applyScore(params.data)
       case 'scoreReset':
         return session.clearScore()
+      case 'stemPrepare':
+        return stems.prepare(params.data.musicInfo)
+      case 'stemRun':
+        return await stems.run(params.data)
+      case 'stemCheck':
+        return stems.checkCachedStems(params.data.musicInfos)
+      case 'cacheCheck':
+        return stems.getCacheStatus(params.data.musicInfos)
+      case 'writeAudioCache':
+        return await stems.writeAudioCache(params.data.musicInfo, Buffer.from(params.data.buffer), params.data.mime)
+      case 'cachedAudioUrl':
+        return stems.getCachedAudioUrl(params.data.musicInfo)
+      case 'stemProgress':
+        return session.setStemProgress(params.data.stems, params.data.ready)
+      case 'cacheInfo':
+        return await stems.getCacheInfo()
+      case 'cacheOpen':
+        return await stems.openCacheDir()
+      case 'cacheSetMax':
+        return await stems.setCacheMax(params.data.maxGb)
+      case 'cacheClear': {
+        // 歌曲缓存与伴奏缓存一起清空（收藏保留在缓存列表中）
+        const result = await stems.clearCache()
+        songs.clearCache()
+        songs.flush()
+        return { ...result, info: await stems.getCacheInfo() }
+      }
     }
   })
 

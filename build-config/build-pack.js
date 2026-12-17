@@ -38,13 +38,21 @@ const options = {
     'node_modules/node-gyp-build',
     'node_modules/bufferutil',
     'node_modules/utf-8-validate',
+    'node_modules/onnxruntime-common/package.json',
+    'node_modules/onnxruntime-common/dist/**/*',
+    'node_modules/onnxruntime-node/package.json',
+    'node_modules/onnxruntime-node/dist/**/*',
     'dist/**/*',
   ],
   asar: {
     smartUnpack: false,
   },
+  asarUnpack: [
+    'node_modules/onnxruntime-node/**/*',
+  ],
   extraResources: [
     './licenses',
+    { from: './models', to: 'models', filter: ['*.onnx'] },
   ],
   publish: [
     {
@@ -272,11 +280,27 @@ const createTarget = {
  * @param {*} packageType 包类型
  * @param {'onTagOrDraft' | 'always' | 'never'} publishType 发布类型
  */
+// onnxruntime-node 的各平台原生库：只打包当前构建目标对应的目录，避免包体暴增
+const getOrtNativeFiles = (target, arch) => {
+  const platformMap = { win: 'win32', mac: 'darwin', linux: 'linux' }
+  const archMap = { x64: 'x64', x86_64: 'x64', ia32: 'ia32', x86: 'ia32', arm64: 'arm64', armv7l: 'arm' }
+  const allowed = {
+    win32: ['x64', 'arm64'],
+    darwin: ['arm64'],
+    linux: ['x64', 'arm64'],
+  }
+  const platform = platformMap[target] ?? process.platform
+  const ortArch = arch ? (archMap[arch] ?? arch) : process.arch
+  if (!allowed[platform]?.includes(ortArch)) return []
+  return [`node_modules/onnxruntime-node/bin/napi-v6/${platform}/${ortArch}/**/*`]
+}
+
 const build = async(target, arch, packageType, publishType) => {
+  const ortFiles = getOrtNativeFiles(target, arch)
   if (target == 'dir') {
     await builder.build({
       dir: true,
-      config: { ...options, ...winOptions, ...linuxOptions, ...macOptions },
+      config: { ...options, files: [...options.files, ...ortFiles], ...winOptions, ...linuxOptions, ...macOptions },
     })
     return
   }
@@ -289,7 +313,7 @@ const build = async(target, arch, packageType, publishType) => {
     ia32: arch == 'x86' || arch == 'x86_64',
     arm64: arch == 'arm64',
     armv7l: arch == 'armv7l',
-    config: { ...options, ...targetInfo.options },
+    config: { ...options, files: [...options.files, ...ortFiles], ...targetInfo.options },
   })
   // .then((result) => {
   //   console.log(JSON.stringify(result))

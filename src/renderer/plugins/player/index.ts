@@ -59,20 +59,29 @@ let pitchShifterNodeTempValue = 1
 let defaultChannelCount = 2
 export const soundR = 0.5
 
-// K歌去人声：originalGain 走原曲，cutGain 走 M/S 中置消除后的伴唱
+// K歌分轨双轨：主播放源走原曲或伴奏轨（originalGain），人声轨经独立增益混合
 export type KtvVocalMode = 'original' | 'cut' | 'guide'
+interface KtvStemSources {
+  instrumental: string
+  vocal: string
+}
 let originalGain: GainNode
-let cutGain: GainNode
-let vocalCutNode: AudioWorkletNode | null = null
-let vocalCutCutParam: AudioParam | null = null
-let vocalCutBypassParam: AudioParam | null = null
-let vocalCutLoadStatus: 'none' | 'loading' | 'connected' = 'none'
+let ktvVocalGain: GainNode | null = null
+let ktvVocalAudio: HTMLAudioElement | null = null
+let ktvVocalSource: MediaElementAudioSourceNode | null = null
+let ktvStemTracks: KtvStemSources | null = null
+let ktvActiveStemInstrumental = ''
+let ktvStemSyncTimer: number | null = null
+let ktvStemSwapToken = 0
 let ktvVocalMode: KtvVocalMode = 'original'
 let ktvGuideLevel = 0.3
+// 主播放器当前播放的是否为 KTV 歌曲：普通播放时 KTV 声态/伴奏音量/分轨全部旁路
+let ktvHostAudioActive = false
 const VOCAL_FADE = 0.12
 
 // K歌伴奏音量（独立于全局 player.volume）与麦克风混音
 let ktvMusicGain: GainNode
+let ktvMusicVolume = 1
 let ktvMicMix: GainNode
 // 麦克风输入链：getUserMedia -> micHPF -> micGain -> 混入点 B
 let micStream: MediaStream | null = null
@@ -80,6 +89,7 @@ let micSourceNode: MediaStreamAudioSourceNode | null = null
 let micHPFNode: BiquadFilterNode | null = null
 let micGainNode: GainNode | null = null
 let micDeviceId = ''
+let micRequestSeq = 0
 let micVolume = 1
 let micMuted = false
 const MIC_FADE = 0.08
@@ -163,17 +173,13 @@ const initGain = () => {
   gainNode = audioContext.createGain()
 }
 
-// K歌混音段：原曲与去人声伴唱两路，默认只放原曲
+// K歌混音段：主播放源与人声轨汇入后统一受伴奏音量控制
 const initVocalMix = () => {
   originalGain = audioContext.createGain()
-  cutGain = audioContext.createGain()
   originalGain.gain.value = 1
-  cutGain.gain.value = 0
-  // 原曲/伴唱两路汇入后统一受伴奏音量控制
   ktvMusicGain = audioContext.createGain()
   ktvMusicGain.gain.value = 1
   originalGain.connect(ktvMusicGain)
-  cutGain.connect(ktvMusicGain)
   // 麦克风混入点 B：在 pitchShifter（及 biquad 链）之后、convolver 之前
   ktvMicMix = audioContext.createGain()
   ktvMicMix.gain.value = 1
@@ -193,7 +199,7 @@ const initAdvancedAudioFeatures = () => {
   initPanner()
   initGain()
   initVocalMix()
-  // source -> analyser -> [originalGain] / [vocalCut -> cutGain] -> ktvMusicGain -> biquadFilter -> pitchShifter -> [ktvMicMix(+mic)] -> [(convolver & convolverSource)->convolverDynamicsCompressor] -> panner -> gain
+  // source -> analyser -> originalGain(+人声轨) -> ktvMusicGain -> biquadFilter -> pitchShifter -> [ktvMicMix(+mic)] -> [(convolver & convolverSource)->convolverDynamicsCompressor] -> panner -> gain
   mediaSource = audioContext.createMediaElementSource(audio)
   mediaSource.connect(analyser)
   analyser.connect(originalGain)
@@ -367,10 +373,9 @@ export const startPanner = () => {
 }
 
 let isConnected = true
-// analyser 分出两路：原曲(originalGain) 与 去人声(vocalCutNode -> cutGain)
+// analyser 输出主播放源（原曲或伴奏轨）到 originalGain
 const connectAnalyserOut = () => {
   analyser?.connect(originalGain)
-  if (vocalCutNode) analyser.connect(vocalCutNode)
 }
 const connectNode = () => {
   if (isConnected) return
@@ -446,6 +451,7 @@ const loadPitchShifterNode = () => {
 
 export const setPitchShifter = (val: number) => {
   // console.log('setPitchShifter', val)
+  if (pitchShifterNodeLoadStatus == 'connected' && pitchShifterNodePitchFactor?.value == val) return
   pitchShifterNodeTempValue = val
   switch (pitchShifterNodeLoadStatus) {
     case 'loading':
@@ -464,68 +470,206 @@ export const setPitchShifter = (val: number) => {
   }
 }
 
-/* ---------- K歌：去人声四态（原唱/伴唱/导唱） ---------- */
+/* ---------- K歌：分轨双轨播放（原唱/伴唱/导唱） ---------- */
+
+const fadeGainParam = (param: AudioParam, target: number, fade = VOCAL_FADE) => {
+  const now = audioContext?.currentTime ?? 0
+  param.cancelScheduledValues(now)
+  param.setValueAtTime(param.value, now)
+  param.linearRampToValueAtTime(target, now + fade)
+}
 
 const applyVocalGains = () => {
-  if (!originalGain || !cutGain) return
-  let originalTarget = 1
-  let cutTarget = 0
-  if (ktvVocalMode == 'cut') {
-    originalTarget = 0
-    cutTarget = 1
-  } else if (ktvVocalMode == 'guide') {
-    originalTarget = ktvGuideLevel
-    cutTarget = 1
+  if (!originalGain) return
+  let vocalTarget = 0
+  if (ktvStemTracks && ktvHostAudioActive) {
+    switch (ktvVocalMode) {
+      case 'original':
+        vocalTarget = 1
+        break
+      case 'guide':
+        vocalTarget = ktvGuideLevel
+        break
+      default:
+        vocalTarget = 0
+    }
   }
+  if (ktvVocalGain) fadeGainParam(ktvVocalGain.gain, vocalTarget)
   const now = audioContext?.currentTime ?? 0
   originalGain.gain.cancelScheduledValues(now)
-  originalGain.gain.setValueAtTime(originalGain.gain.value, now)
-  originalGain.gain.linearRampToValueAtTime(originalTarget, now + VOCAL_FADE)
-  cutGain.gain.cancelScheduledValues(now)
-  cutGain.gain.setValueAtTime(cutGain.gain.value, now)
-  cutGain.gain.linearRampToValueAtTime(cutTarget, now + VOCAL_FADE)
-  // 原唱态旁路 Worklet，避免无谓处理并保持音质
-  if (vocalCutBypassParam) vocalCutBypassParam.value = ktvVocalMode == 'original' ? 1 : 0
+  originalGain.gain.setValueAtTime(1, now)
 }
 
-const loadVocalCutNode = () => {
-  if (vocalCutLoadStatus != 'none') return
-  vocalCutLoadStatus = 'loading'
-  initAdvancedAudioFeatures()
-  void audioContext.audioWorklet.addModule(new URL(
-    /* webpackChunkName: 'vocal_cut.audioWorklet' */
-    './ktv/vocal-cut-processor.js',
-    import.meta.url,
-  )).then(() => {
-    vocalCutNode = new AudioWorkletNode(audioContext, 'vocal-cut-processor', { outputChannelCount: [2] })
-    vocalCutCutParam = vocalCutNode.parameters.get('cut') ?? null
-    vocalCutBypassParam = vocalCutNode.parameters.get('bypass') ?? null
-    if (vocalCutCutParam) vocalCutCutParam.value = 0.9
-    vocalCutNode.connect(cutGain)
-    if (isConnected) analyser.connect(vocalCutNode)
-    vocalCutLoadStatus = 'connected'
-    applyVocalGains()
-  }).catch((err) => {
-    console.error('Load vocal cut audio worklet failed:', err)
-    vocalCutLoadStatus = 'none'
-  })
-}
-
-// 设置去人声模式；guideLevel 仅在 guide 模式生效（原唱残留占比）
-export const setKtvVocalMode = (mode: KtvVocalMode, guideLevel?: number) => {
-  ktvVocalMode = mode
-  if (typeof guideLevel == 'number' && Number.isFinite(guideLevel)) {
-    ktvGuideLevel = Math.min(1, Math.max(0, guideLevel))
+// 人声轨跟随主播放器的播放/暂停、进度、倍速与音量
+const syncKtvVocalElement = (forceTime = false) => {
+  const vocal = ktvVocalAudio
+  if (!vocal || !ktvStemTracks || !audio) return
+  if (vocal.volume != audio.volume) vocal.volume = audio.volume
+  if (vocal.muted != audio.muted) vocal.muted = audio.muted
+  if (vocal.playbackRate != audio.playbackRate) vocal.playbackRate = audio.playbackRate
+  if (vocal.preservesPitch != audio.preservesPitch) vocal.preservesPitch = audio.preservesPitch
+  if (audio.paused || audio.ended) {
+    if (!vocal.paused) vocal.pause()
+    return
   }
+  const drift = vocal.currentTime - audio.currentTime
+  const threshold = forceTime ? 0.002 : 0.02
+  if (Math.abs(drift) > threshold) {
+    try {
+      vocal.currentTime = audio.currentTime
+    } catch {}
+  }
+  if (vocal.paused) {
+    void vocal.play().catch(() => {})
+  }
+}
+
+const ensureKtvVocalChain = () => {
   initAdvancedAudioFeatures()
-  if (mode != 'original') loadVocalCutNode()
+  if (!ktvVocalAudio) {
+    const vocal = new window.Audio()
+    vocal.preload = 'auto'
+    vocal.controls = false
+    vocal.crossOrigin = 'anonymous'
+    ktvVocalAudio = vocal
+    ktvVocalGain = audioContext.createGain()
+    ktvVocalGain.gain.value = 0
+    ktvVocalSource = audioContext.createMediaElementSource(vocal)
+    ktvVocalSource.connect(ktvVocalGain)
+    ktvVocalGain.connect(ktvMusicGain)
+    audio?.addEventListener('playing', () => { syncKtvVocalElement(true) })
+    audio?.addEventListener('play', () => { syncKtvVocalElement() })
+    audio?.addEventListener('pause', () => { syncKtvVocalElement() })
+    audio?.addEventListener('waiting', () => { ktvVocalAudio?.pause() })
+    audio?.addEventListener('ended', () => { ktvVocalAudio?.pause() })
+    audio?.addEventListener('seeking', () => { syncKtvVocalElement(true) })
+    audio?.addEventListener('seeked', () => { syncKtvVocalElement(true) })
+    audio?.addEventListener('ratechange', () => { syncKtvVocalElement() })
+    vocal.addEventListener('playing', () => {
+      if (!ktvStemTracks || !audio || audio.paused) return
+      if (Math.abs(vocal.currentTime - audio.currentTime) > 0.006) {
+        try {
+          vocal.currentTime = audio.currentTime
+        } catch {}
+      }
+    })
+    audio?.addEventListener('volumechange', () => {
+      if (!ktvVocalAudio || !audio) return
+      ktvVocalAudio.volume = audio.volume
+      ktvVocalAudio.muted = audio.muted
+    })
+    if (ktvStemSyncTimer == null) {
+      ktvStemSyncTimer = window.setInterval(() => {
+        if (ktvStemTracks) syncKtvVocalElement()
+      }, 250)
+    }
+  }
+  return ktvVocalAudio
+}
+
+// 绑定人声轨（主播放源由 setResource/activateKtvStemPlayback 切换）
+export const bindKtvStemTracks = (stems: KtvStemSources | null) => {
+  if (!stems) {
+    clearKtvStemPlayback()
+    return
+  }
+  const vocal = ensureKtvVocalChain()
+  if (!vocal) return
+  const needLoad = !ktvStemTracks || ktvStemTracks.vocal != stems.vocal || !vocal.src
+  ktvStemTracks = {
+    instrumental: stems.instrumental,
+    vocal: stems.vocal,
+  }
+  ktvActiveStemInstrumental = stems.instrumental
+  if (needLoad) {
+    vocal.src = stems.vocal
+    vocal.load()
+  }
+  applyVocalGains()
+}
+
+// 当前主播放源是否已经在播放该分轨
+export const isKtvStemPlaybackActive = (stems: KtvStemSources) => {
+  return ktvActiveStemInstrumental == stems.instrumental &&
+    ktvStemTracks?.vocal == stems.vocal &&
+    !!audio?.src &&
+    audio.src == stems.instrumental
+}
+
+// 判断 URL 是否指向 KTV 分轨 HTTP 资源
+const STEM_URL_MARK = '/ktv/stem/'
+const isKtvStemUrl = (url?: string) => !!url && url.includes(STEM_URL_MARK)
+
+// 清理分轨播放状态；如果主 audio 当前 src 还指向 stem URL，一并清空，防止 HTTP server 停止后失声
+const clearKtvStemPlayback = () => {
+  ktvStemSwapToken++
+  ktvStemTracks = null
+  ktvActiveStemInstrumental = ''
+  if (ktvVocalAudio) {
+    ktvVocalAudio.pause()
+    ktvVocalAudio.removeAttribute('src')
+    ktvVocalAudio.src = ''
+  }
+  if (audio && isKtvStemUrl(audio.src)) {
+    audio.src = ''
+    audio.removeAttribute('src')
+  }
+  applyVocalGains()
+}
+
+// 分轨就绪后热切换主播放源到伴奏轨，并保持当前进度与播放状态
+export const activateKtvStemPlayback = (stems: KtvStemSources) => {
+  const audioEl = audio
+  if (!audioEl) return
+  if (ktvActiveStemInstrumental == stems.instrumental && ktvStemTracks?.vocal == stems.vocal) return
+  ensureKtvVocalChain()
+  const currentTime = audioEl.currentTime || 0
+  const hasSource = !!audioEl.src && audioEl.readyState >= 1 && !audioEl.error
+  const wasPlaying = !audioEl.paused && !audioEl.ended
+  const prevAutoplay = audioEl.autoplay
+  const token = ++ktvStemSwapToken
+  bindKtvStemTracks(stems)
+  if (!hasSource) {
+    audioEl.src = stems.instrumental
+    return
+  }
+  const handleMeta = () => {
+    audioEl.removeEventListener('loadedmetadata', handleMeta)
+    if (token != ktvStemSwapToken) return
+    try {
+      if (currentTime > 0) audioEl.currentTime = currentTime
+    } catch {}
+    audioEl.autoplay = prevAutoplay
+    if (wasPlaying) {
+      void audioEl.play().catch(() => {})
+    } else {
+      audioEl.pause()
+    }
+  }
+  audioEl.autoplay = false
+  audioEl.addEventListener('loadedmetadata', handleMeta)
+  audioEl.src = stems.instrumental
+  audioEl.load()
+}
+
+// 设置声态；guideLevel 仅在 guide 模式生效（人声轨增益）
+export const setKtvVocalMode = (mode: KtvVocalMode, guideLevel?: number) => {
+  initAdvancedAudioFeatures()
+  const nextGuide = typeof guideLevel == 'number' && Number.isFinite(guideLevel)
+    ? Math.min(1, Math.max(0, guideLevel))
+    : ktvGuideLevel
+  if (mode == ktvVocalMode && nextGuide == ktvGuideLevel) return
+  ktvVocalMode = mode
+  ktvGuideLevel = nextGuide
   applyVocalGains()
 }
 
 // 退出 KTV 时还原为原唱，避免污染普通播放
 export const resetKtvVocalMode = () => {
+  if (ktvVocalMode == 'original' && ktvGuideLevel == 0.3) return
   ktvVocalMode = 'original'
-  if (originalGain && cutGain) applyVocalGains()
+  ktvGuideLevel = 0.3
+  applyVocalGains()
 }
 
 /* ---------- K歌：麦克风输入与伴奏音量 ---------- */
@@ -577,6 +721,8 @@ const applyMicReverb = () => {
 }
 
 const destroyMicChain = () => {
+  // 让仍在等待 getUserMedia 的旧请求失效
+  micRequestSeq++
   detachPitchDetect()
   micSourceNode?.disconnect()
   micSourceNode = null
@@ -630,6 +776,7 @@ export const startMic = async(deviceId?: string): Promise<boolean> => {
   }
   destroyMicChain()
   micDeviceId = id
+  const seq = ++micRequestSeq
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -640,6 +787,11 @@ export const startMic = async(deviceId?: string): Promise<boolean> => {
         autoGainControl: false,
       },
     })
+    // 设备在等待授权期间被切换/关闭：丢弃这次结果，避免残留第二个麦克风流
+    if (seq != micRequestSeq) {
+      for (const track of stream.getTracks()) track.stop()
+      return false
+    }
     // eslint-disable-next-line require-atomic-updates
     micStream = stream
   } catch (err) {
@@ -691,27 +843,46 @@ export const setMicDeviceId = (deviceId: string) => {
 }
 
 export const setMicVolume = (volume: number) => {
-  micVolume = Math.min(1, Math.max(0, volume))
+  const next = Math.min(1, Math.max(0, volume))
+  if (next == micVolume) return
+  micVolume = next
   applyMicGain()
 }
 
 export const setMicMuted = (muted: boolean) => {
+  if (muted == micMuted) return
   micMuted = muted
   applyMicGain()
 }
 
-// K歌伴奏音量（独立于全局 player.volume）
-export const setKtvMusicVolume = (volume: number) => {
+const applyKtvMusicGain = (target: number) => {
   if (!ktvMusicGain) return
-  const target = Math.min(1, Math.max(0, volume))
   const now = audioContext?.currentTime ?? 0
   ktvMusicGain.gain.cancelScheduledValues(now)
   ktvMusicGain.gain.setValueAtTime(ktvMusicGain.gain.value, now)
   ktvMusicGain.gain.linearRampToValueAtTime(target, now + VOCAL_FADE)
 }
 
+// 主播放器切换 KTV/普通归属：非 KTV 播放时还原伴奏音量、屏蔽人声轨
+export const setKtvHostAudioActive = (active: boolean) => {
+  if (active == ktvHostAudioActive) return
+  ktvHostAudioActive = active
+  applyVocalGains()
+  applyKtvMusicGain(active ? ktvMusicVolume : 1)
+}
+
+// K歌伴奏音量（独立于全局 player.volume）
+export const setKtvMusicVolume = (volume: number) => {
+  const target = Math.min(1, Math.max(0, volume))
+  if (target == ktvMusicVolume) return
+  ktvMusicVolume = target
+  if (!ktvHostAudioActive) return
+  applyKtvMusicGain(target)
+}
+
 // K歌混响预设（仅作用于麦克风支路）
 export const setKtvReverb = (preset: KtvReverbPreset) => {
+  if (preset == ktvReverbPreset) return
   ktvReverbPreset = preset
   applyMicReverb()
 }
@@ -721,17 +892,27 @@ export const stopMic = () => {
   destroyMicChain()
   micMuted = false
   ktvReverbPreset = 'off'
-  setKtvMusicVolume(1)
+  ktvMusicVolume = 1
+  if (ktvMusicGain) {
+    const now = audioContext?.currentTime ?? 0
+    ktvMusicGain.gain.cancelScheduledValues(now)
+    ktvMusicGain.gain.setValueAtTime(1, now)
+  }
 }
 
 export const hasInitedAdvancedAudioFeatures = (): boolean => audioContext != null
 
 export const setResource = (src: string) => {
+  // 切换到非 stem 源（如原曲 URL）时，主动清理 stem 播放状态，防止残留 stem URL 指向已关闭的 HTTP server
+  if (ktvStemTracks && !isKtvStemUrl(src)) {
+    clearKtvStemPlayback()
+  }
   if (audio) audio.src = src
 }
 
 export const setPlay = () => {
-  void audio?.play()
+  // play() 可能因紧接着的 pause()/stop() 被打断而 reject，忽略避免控制台报错
+  void audio?.play().catch(() => {})
 }
 
 export const setPause = () => {
@@ -739,6 +920,7 @@ export const setPause = () => {
 }
 
 export const setStop = () => {
+  if (ktvStemTracks) clearKtvStemPlayback()
   if (audio) {
     audio.src = ''
     audio.removeAttribute('src')

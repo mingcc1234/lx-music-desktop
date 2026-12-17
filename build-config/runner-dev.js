@@ -19,7 +19,11 @@ const replaceLib = require('./build-before-pack')
 const treeKill = require('tree-kill')
 const { debounce } = require('./utils')
 
+// 主进程改动后，等待这么久没有新的编译完成再重启 Electron（AI 连续改多个文件时避免频繁重启）
+const ELECTRON_RESTART_DELAY = 8000
+
 let electronProcess = null
+let isRestartingElectron = false
 let hotMiddlewareRenderer
 let hotMiddlewareRendererLyric
 
@@ -136,12 +140,46 @@ function startRendererScripts() {
   })
 }
 
+function killElectron() {
+  return new Promise(resolve => {
+    const proc = electronProcess
+    if (!proc) {
+      resolve()
+      return
+    }
+    electronProcess = null
+    proc.removeAllListeners()
+    let finished = false
+    const finish = () => {
+      if (finished) return
+      finished = true
+      clearTimeout(timer)
+      resolve()
+    }
+    // 兜底：避免旧进程未触发 close 时一直卡住
+    const timer = setTimeout(finish, 3000)
+    proc.once('close', finish)
+    treeKill(proc.pid, err => {
+      if (err) finish()
+    })
+  })
+}
+
+async function restartElectron() {
+  if (isRestartingElectron) return
+  isRestartingElectron = true
+  // 等待旧进程完全退出，释放单实例锁后再启动新进程
+  await killElectron()
+  isRestartingElectron = false
+  startElectron()
+}
+
 function startMain() {
   let firstRun = true
   return new Promise((resolve, reject) => {
     // mainConfig.entry.main = [path.join(__dirname, '../src/main/index.dev.js')].concat(mainConfig.entry.main)
     // mainConfig.mode = 'development'
-    const runElectronDelay = debounce(startElectron, 200)
+    const runElectronDelay = debounce(restartElectron, ELECTRON_RESTART_DELAY)
     const compiler = webpack(mainConfig)
 
     compiler.hooks.watchRun.tapAsync('watch-run', (compilation, done) => {
@@ -158,10 +196,6 @@ function startMain() {
       }
 
       // logStats('Main', stats)
-      if (electronProcess) {
-        electronProcess.removeAllListeners()
-        treeKill(electronProcess.pid)
-      }
       if (firstRun) {
         firstRun = false
         resolve()
@@ -184,16 +218,19 @@ function startElectron() {
     args = args.concat(process.argv.slice(2))
   }
 
-  electronProcess = spawn(electron, args)
+  const proc = spawn(electron, args)
+  electronProcess = proc
 
-  electronProcess.stdout.on('data', data => {
+  proc.stdout.on('data', data => {
     electronLog(data, 'blue')
   })
-  electronProcess.stderr.on('data', data => {
+  proc.stderr.on('data', data => {
     electronLog(data, 'red')
   })
 
-  electronProcess.on('close', () => {
+  proc.on('close', () => {
+    // 仅当前 Electron 进程正常退出（如关闭应用窗口）时才结束开发服务
+    if (electronProcess !== proc) return
     process.exit()
   })
 }

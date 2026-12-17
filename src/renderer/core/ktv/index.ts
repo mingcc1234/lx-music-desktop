@@ -1,64 +1,23 @@
-import { markRaw, watch } from '@common/utils/vueTools'
-import { toNewMusicInfo } from '@common/utils/tools'
-import { deduplicationList } from '@renderer/utils'
-import music from '@renderer/utils/musicSdk'
+import { watch } from '@common/utils/vueTools'
 import { playKtvMusic, stop } from '@renderer/core/player'
-import { setKtvVocalMode, resetKtvVocalMode, setPitchShifter, startMic, stopMic, setMicDeviceId, setMicVolume, setMicMuted, setKtvMusicVolume, setKtvReverb, playKtvEffect, getAnalyser, startKtvRecording, stopKtvRecording, setKtvPitchListener, setKtvPitchEnabled } from '@renderer/plugins/player'
+import { setKtvVocalMode, resetKtvVocalMode, setPitchShifter, startMic, stopMic, setMicDeviceId, setMicVolume, setMicMuted, setKtvMusicVolume, setKtvReverb, playKtvEffect, getAnalyser, startKtvRecording, stopKtvRecording, setKtvPitchListener, setKtvPitchEnabled, bindKtvStemTracks, setKtvHostAudioActive } from '@renderer/plugins/player'
 import { appSetting } from '@renderer/store/setting'
 import { getLyricInfo, getMusicUrl } from '@renderer/core/music'
 import { ktv } from '@renderer/store/ktv'
-import { onKtvRequest, sendKtvResponse, sendKtvEnded, sendKtvAction } from '@renderer/utils/ipc'
+import { playMusicInfo, isPlay } from '@renderer/store/player/state'
+import { onKtvRequest, onKtvStem, sendKtvResponse, sendKtvEnded, sendKtvAction } from '@renderer/utils/ipc'
 import { startScoring, pushPitchFrame, finishScoring, isScoringActive } from './scoring'
+import { activateReadyKtvStems, cacheKtvSongAudio, checkStemReady, getCachedAudioUrl, handleKtvStemEvent, ktvIdleStem, ktvStems, prepareKtvStems, reportKtvStemProgress } from './stems'
+import { searchMusic, getHotSongs, loadCachedSongs } from './catalog'
 
-const SEARCH_LIMIT = 10
-const MAX_RESULT = 40
-const HOT_PER_SOURCE = 15
 // 频谱下发档位数与频率（约 10Hz）
 const SPECTRUM_BINS = 48
 const SPECTRUM_INTERVAL = 100
 let recordMusicInfo: LX.Music.MusicInfo | null = null
-// 每个音源挑「热歌」榜的优先级：精确热歌榜 > 含「热歌」> 综合榜 > 榜单首项
-const HOT_BOARD_KEYWORDS = ['热歌榜', '热歌', 'TOP500', '飙升榜']
-
-const searchMusic = async(keyword: string): Promise<LX.Music.MusicInfo[]> => {
-  const sdk = music as any
-  const tasks = sdk.sources.map(({ id }: { id: string }) => {
-    const search = sdk[id]?.musicSearch?.search
-    if (typeof search != 'function') return Promise.resolve(null)
-    return sdk[id].musicSearch.search(keyword, 1, SEARCH_LIMIT).catch(() => null)
-  })
-  const results = await Promise.all(tasks)
-  const list: LX.Music.MusicInfo[] = []
-  for (const result of results) {
-    if (!result?.list) continue
-    for (const item of result.list) list.push(markRaw(toNewMusicInfo(item)))
-  }
-  return deduplicationList(list).slice(0, MAX_RESULT)
-}
-
-// 热门榜：聚合各音源「热歌」榜首页，作为开唱时的兜底曲源
-const getHotSongs = async(): Promise<LX.Music.MusicInfo[]> => {
-  const sdk = music as any
-  const list: LX.Music.MusicInfo[] = []
-  const tasks = sdk.sources.map(async({ id }: { id: string }) => {
-    try {
-      const leaderboard = sdk[id]?.leaderboard
-      if (typeof leaderboard?.getBoards != 'function' || typeof leaderboard?.getList != 'function') return
-      const boards = await leaderboard.getBoards()
-      const boardList: any[] = boards?.list ?? []
-      if (!boardList.length) return
-      let board = boardList.find(item => HOT_BOARD_KEYWORDS.some(keyword => item.name === keyword))
-      if (!board) board = boardList.find(item => HOT_BOARD_KEYWORDS.some(keyword => item.name?.includes(keyword)))
-      board ??= boardList[0]
-      const result = await leaderboard.getList(board.bangid, 1)
-      for (const item of (result?.list ?? []).slice(0, HOT_PER_SOURCE)) list.push(markRaw(toNewMusicInfo(item)))
-    } catch {
-      // 单个音源失败不影响整体
-    }
-  })
-  await Promise.all(tasks)
-  return deduplicationList(list).slice(0, MAX_RESULT)
-}
+// 从大屏发声切回电脑时，主机重新接管播放需要跳到的进度（秒）
+let pendingStartSeek = 0
+// 上次同步给音频链的主机 KTV 播放状态，用于判断是否需要清理分轨
+let syncedHostPlaying = false
 
 const handleRequest = async(request: LX.Ktv.BridgeRequest) => {
   try {
@@ -69,14 +28,19 @@ const handleRequest = async(request: LX.Ktv.BridgeRequest) => {
         return { ok: true, data: await searchMusic(String(request.params?.keyword ?? '').trim()) }
       case 'hot':
         return { ok: true, data: await getHotSongs() }
-      case 'play':
+      case 'play': {
+        const progress = Number(request.params?.progress)
+        pendingStartSeek = Number.isFinite(progress) && progress > 1 ? progress : 0
         playKtvMusic(request.params.musicInfo)
         return { ok: true, data: true }
-      // 曲库可用性预检：能取到播放地址即认为可播（复用 music_url 缓存）
+      }
+      // 曲库可用性预检：本地已缓存原曲或能取到播放地址即认为可播（复用 music_url 缓存）
       case 'precheck': {
         const musicInfo = request.params?.musicInfo
         if (!musicInfo?.id) return { ok: true, data: { available: false, message: '歌曲信息不完整' } }
         try {
+          const cachedUrl = await getCachedAudioUrl(musicInfo)
+          if (cachedUrl) return { ok: true, data: { available: true } }
           const url = await getMusicUrl({ musicInfo })
           return { ok: true, data: { available: !!url } }
         } catch (err: any) {
@@ -101,10 +65,12 @@ const handleRequest = async(request: LX.Ktv.BridgeRequest) => {
         resetKtvVocalMode()
         setPitchShifter(Number(appSetting['player.soundEffect.pitchShifter.playbackRate']) || 1)
         return { ok: true, data: true }
-      // 浏览器发声：主进程反向代理需要歌曲的原始播放地址
+      // 浏览器发声：主进程反向代理需要歌曲的原始播放地址（优先使用本地已缓存原曲）
       case 'getUrl': {
         const musicInfo = request.params?.musicInfo
         if (!musicInfo?.id) return { ok: false, message: '歌曲信息不完整' }
+        const cachedUrl = await getCachedAudioUrl(musicInfo)
+        if (cachedUrl) return { ok: true, data: cachedUrl }
         const url = await getMusicUrl({ musicInfo })
         return { ok: true, data: url }
       }
@@ -117,15 +83,18 @@ const handleRequest = async(request: LX.Ktv.BridgeRequest) => {
         recordMusicInfo = request.params?.musicInfo ?? null
         return { ok: true, data: startKtvRecording() }
       case 'recordStop': {
+        // 先固定当前录音归属的歌曲：下一首的 recordStart 可能在录音收尾期间到达并覆盖 recordMusicInfo
+        const musicInfo = recordMusicInfo
         const result = await stopKtvRecording()
-        if (result && recordMusicInfo) {
+        if (result && musicInfo) {
           void sendKtvAction('recordingSave', {
-            musicInfo: recordMusicInfo,
+            musicInfo,
             duration: result.duration,
             buffer: result.buffer,
           })
         }
-        recordMusicInfo = null
+        // 收尾期间可能已开始下一首录音，只有仍属于本次时才清空
+        if (recordMusicInfo === musicInfo) recordMusicInfo = null
         return { ok: true, data: true }
       }
       default:
@@ -152,39 +121,107 @@ export default () => {
     })
   })
 
+  // 媒体加载完成后跳到目标进度，避免切回电脑时从头开始
+  window.app_event.on('playerLoadeddata', () => {
+    if (pendingStartSeek <= 0) return
+    const progress = pendingStartSeek
+    pendingStartSeek = 0
+    window.app_event.setProgress(progress)
+  })
+
   window.app_event.on('playerEnded', () => {
-    // 歌曲结束：先上报娱乐评分（若开启），再通知会话切歌
+    // 仅主机真正播放的 KTV 歌曲结束才结算/切歌，避免普通播放结束误触发 KTV 评分与切歌
+    if (!ktv.hostPlaying || ktv.session?.nowPlaying?.musicInfo.id != playMusicInfo.musicInfo?.id) return
+    // 歌曲结束：先上报娱乐评分（若开启），等主进程收到后再通知会话切歌，避免评分错记到下一首
     if (appSetting['ktv.scoring'] && isScoringActive()) {
       const result = finishScoring()
-      if (result) void sendKtvAction('score', result)
+      if (result) {
+        void sendKtvAction('score', result)
+          .catch(() => {})
+          .finally(() => { sendKtvEnded() })
+        return
+      }
     }
     sendKtvEnded()
   })
 
-  // 会话快照变化时同步演唱声态（原唱/伴唱/导唱）、升降调、麦克风/伴奏音量到音频链
-  watch(() => ktv.session, (session) => {
-    if (session) {
-      setKtvVocalMode(session.vocalMode ?? 'original', session.guideLevel)
-      setPitchShifter(2 ** ((session.pitch ?? 0) / 12))
+  onKtvStem(({ params }) => {
+    handleKtvStemEvent(params)
+  })
+
+  const getNormalPitch = () => Number(appSetting['player.soundEffect.pitchShifter.playbackRate']) || 1
+  const isKtvSinging = () => !!appSetting['ktv.enable'] && !!ktv.session?.nowPlaying
+  const isKtvHostPlaying = () => isKtvSinging() && ktv.hostPlaying
+
+  // 会话/播放归属变化时同步音频链：KTV 声态、升降调、伴奏音量与分轨只在主机播放 KTV 歌曲时生效，
+  // 普通播放与 KTV 空闲时旁路，避免麦克风/变调/伴奏轨污染正常听歌
+  const syncKtvAudioChain = () => {
+    const session = ktv.session
+    const singing = isKtvSinging()
+    const hostPlaying = isKtvHostPlaying()
+    setKtvHostAudioActive(hostPlaying)
+    if (singing && session) {
       setMicVolume(session.micVolume ?? 1)
       setMicMuted(session.micMuted ?? false)
-      setKtvMusicVolume(session.musicVolume ?? 1)
       setKtvReverb(session.reverb ?? 'off')
     } else {
-      resetKtvVocalMode()
       setKtvReverb('off')
-      setPitchShifter(Number(appSetting['player.soundEffect.pitchShifter.playbackRate']) || 1)
+    }
+    if (hostPlaying && session) {
+      setKtvVocalMode(session.vocalMode ?? 'original', session.guideLevel)
+      setPitchShifter(2 ** ((session.pitch ?? 0) / 12))
+      setKtvMusicVolume(session.musicVolume ?? 1)
+      if (session.vocalMode && session.vocalMode != 'original') {
+        // 分轨已缓存时立即热切换到双轨播放
+        activateReadyKtvStems()
+      }
+    } else {
+      resetKtvVocalMode()
+      setPitchShifter(getNormalPitch())
+      // 退出 KTV 播放归属时清理分轨，清空主 audio 的 stem URL，避免普通播放继续使用伴奏轨
+      if (syncedHostPlaying || !session) bindKtvStemTracks(null)
+    }
+    syncedHostPlaying = hostPlaying
+    reportKtvStemProgress()
+  }
+  watch([() => ktv.session, () => ktv.hostPlaying], syncKtvAudioChain)
+  watch(() => appSetting['ktv.enable'], (enable) => {
+    if (!enable) ktv.hostPlaying = false
+    syncKtvAudioChain()
+  })
+
+  // 新歌开始演唱时优先准备当前歌曲分轨；已点队列所有歌曲依次提前分轨
+  watch(() => ktv.session?.nowPlaying?.queueId, (queueId) => {
+    reportKtvStemProgress()
+    if (!queueId || !appSetting['ktv.enable']) return
+    const musicInfo = ktv.session?.nowPlaying?.musicInfo
+    if (musicInfo) void prepareKtvStems(musicInfo, true)
+  })
+  watch(() => {
+    const queue = ktv.session?.queue
+    return queue?.length ? queue.map(item => item.queueId).join(',') : ''
+  }, (queueIds) => {
+    reportKtvStemProgress()
+    if (!queueIds || !appSetting['ktv.enable']) return
+    const queue = ktv.session?.queue ?? []
+    for (const item of queue) {
+      if (item?.musicInfo) void prepareKtvStems(item.musicInfo, false)
     }
   })
 
-  // K歌开启时打开麦克风，关闭时释放设备并还原音量
+  // 仅 KTV 有正在演唱的歌曲时打开麦克风，空闲/普通播放时释放设备，避免环境声混入正常听歌
+  let micRunning = false
+  const shouldMicRun = () => isKtvSinging()
   const syncMic = () => {
-    if (appSetting['ktv.enable']) void startMic(appSetting['ktv.micDeviceId'])
+    const shouldRun = shouldMicRun()
+    if (shouldRun == micRunning) return
+    micRunning = shouldRun
+    if (shouldRun) void startMic(appSetting['ktv.micDeviceId'])
     else stopMic()
   }
-  watch(() => appSetting['ktv.enable'], syncMic)
+  watch([() => appSetting['ktv.enable'], () => ktv.session?.nowPlaying?.queueId], syncMic)
   watch(() => appSetting['ktv.micDeviceId'], (deviceId) => {
-    if (!appSetting['ktv.enable']) return
+    if (!shouldMicRun()) return
     setMicDeviceId(deviceId)
   })
   syncMic()
@@ -192,9 +229,10 @@ export default () => {
   // 频谱：约 10Hz 采样 analyser 下发给大屏
   startSpectrumLoop()
 
-  // 音准检测（简化评分 + 大屏音准条）：仅在开启评分且 K歌开启时挂载麦克风支路
+  // 音准检测（大屏实时音高条 + 简化评分）：仅 KTV 演唱期间上报/累计，普通播放与空闲时不工作
   let lastPitchSent = 0
   setKtvPitchListener((freq, rms) => {
+    if (!isKtvSinging()) return
     if (isScoringActive()) pushPitchFrame(freq, rms)
     const now = Date.now()
     if (now - lastPitchSent >= 80) {
@@ -203,18 +241,136 @@ export default () => {
     }
   })
   const syncScoring = () => {
-    const enabled = !!appSetting['ktv.enable'] && appSetting['ktv.scoring'] === true
-    setKtvPitchEnabled(enabled)
-    if (!enabled) finishScoring()
+    const singing = isKtvSinging()
+    setKtvPitchEnabled(singing)
+    const scoringEnabled = singing && appSetting['ktv.scoring'] === true
+    if (!scoringEnabled) {
+      finishScoring()
+      return
+    }
+    // 演唱中途打开评分：从当前时刻开始累计
+    if (ktv.session?.nowPlaying?.queueId && !isScoringActive()) startScoring()
   }
   watch(() => appSetting['ktv.scoring'], syncScoring)
   watch(() => appSetting['ktv.enable'], syncScoring)
-  syncScoring()
-
-  // 新歌开始演唱时（重新）开始评分累计
   watch(() => ktv.session?.nowPlaying?.queueId, (queueId) => {
-    if (queueId && appSetting['ktv.scoring']) startScoring()
+    const singing = !!queueId && !!appSetting['ktv.enable']
+    setKtvPitchEnabled(singing)
+    if (singing && appSetting['ktv.scoring']) startScoring()
+    else finishScoring()
   })
+  syncScoring()
+  // 开启 K歌时如果已有待唱歌曲，补一次分轨准备
+  watch(() => appSetting['ktv.enable'], (enable) => {
+    reportKtvStemProgress()
+    if (!enable) return
+    const musicInfo = ktv.session?.nowPlaying?.musicInfo
+    if (musicInfo) void prepareKtvStems(musicInfo, true)
+    const queue = ktv.session?.queue ?? []
+    for (const item of queue) {
+      if (item?.musicInfo) void prepareKtvStems(item.musicInfo, false)
+    }
+  })
+
+  // 空闲时自动为已缓存的歌生成伴奏分轨，方便下次点歌直接切伴奏
+  watch([
+    () => ktv.session,
+    () => ktv.session?.nowPlaying?.queueId,
+    () => ktv.session?.queue?.length,
+    () => ktv.hostPlaying,
+    () => appSetting['ktv.enable'],
+    () => isPlay.value,
+  ], () => {
+    syncIdleStem()
+  })
+  syncIdleStem()
+}
+
+// 空闲分轨调度：KTV 开启且没有正在演唱/待唱歌曲、普通播放器也未在播放时，逐首处理已缓存歌曲
+const IDLE_STEM_INITIAL_DELAY = 5000
+const IDLE_STEM_INTERVAL = 15000
+const IDLE_STEM_NEXT_DELAY = 2500
+let idleStemTimer: number | null = null
+let idleStemRunning = false
+const idleStemFailed = new Set<string>()
+
+const isKtvIdle = () => {
+  if (!appSetting['ktv.enable']) return false
+  const session = ktv.session
+  if (!session) return false
+  if (session.nowPlaying) return false
+  if (session.queue?.length) return false
+  if (ktv.hostPlaying) return false
+  if (isPlay.value) return false
+  return true
+}
+
+const scheduleIdleStem = (delay = IDLE_STEM_INTERVAL) => {
+  if (idleStemTimer != null) return
+  idleStemTimer = window.setTimeout(() => {
+    idleStemTimer = null
+    void runIdleStemTask()
+  }, delay)
+}
+
+const runIdleStemTask = async() => {
+  if (idleStemRunning || !isKtvIdle()) return
+  idleStemRunning = true
+  let processed = false
+  let hasWork = false
+  try {
+    // 每轮低开销检查缓存列表是否有新增（如新点的歌、手机同步过来的收藏）
+    const list = await loadCachedSongs(false)
+    if (list.length) {
+      await checkStemReady(list)
+      const next = list.find(item => {
+        if (!item?.id || idleStemFailed.has(item.id)) return false
+        return ktvStems.audioReadyBySongId[item.id] !== true || ktvStems.readyBySongId[item.id] !== true
+      })
+      if (next) {
+        hasWork = true
+        ktvIdleStem.active = true
+        ktvIdleStem.currentId = next.id
+        ktvIdleStem.currentName = next.name || ''
+        ktvIdleStem.currentSinger = next.singer || ''
+        ktvIdleStem.status = ''
+        ktvIdleStem.percent = 0
+        ktvIdleStem.message = ''
+        let ok = true
+        // 先缓存原曲音频，再基于缓存音频生成伴奏分轨
+        if (ktvStems.audioReadyBySongId[next.id] !== true) {
+          ok = await cacheKtvSongAudio(next)
+          if (!ok) idleStemFailed.add(next.id)
+        }
+        if (ok && ktvStems.readyBySongId[next.id] !== true) {
+          const info = await prepareKtvStems(next, false)
+          if (!info) {
+            ok = false
+            idleStemFailed.add(next.id)
+          }
+        }
+        processed = ok
+      }
+    }
+  } catch (err) {
+    console.warn('Idle cache/stem prepare failed:', err)
+  } finally {
+    // eslint-disable-next-line require-atomic-updates
+    idleStemRunning = false
+    ktvIdleStem.active = false
+    ktvIdleStem.currentId = ''
+    ktvIdleStem.currentName = ''
+    ktvIdleStem.currentSinger = ''
+    ktvIdleStem.status = ''
+    ktvIdleStem.percent = 0
+    ktvIdleStem.message = ''
+  }
+  if (!isKtvIdle()) return
+  scheduleIdleStem(processed || hasWork ? IDLE_STEM_NEXT_DELAY : IDLE_STEM_INTERVAL)
+}
+
+const syncIdleStem = () => {
+  if (isKtvIdle()) scheduleIdleStem(IDLE_STEM_INITIAL_DELAY)
 }
 
 // 频谱循环：仅桌面端有音频图，浏览器/大屏通过 WS 接收
@@ -225,7 +381,7 @@ const startSpectrumLoop = () => {
     if (!appSetting['ktv.enable']) return
     const session = ktv.session
     const analyserNode = getAnalyser()
-    if (!session || !analyserNode || session.state.status != 'playing') return
+    if (!session || !ktv.hostPlaying || !analyserNode || session.state.status != 'playing') return
     const data = new Uint8Array(analyserNode.frequencyBinCount)
     analyserNode.getByteFrequencyData(data)
     const out: number[] = new Array(SPECTRUM_BINS)

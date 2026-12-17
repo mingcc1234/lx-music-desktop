@@ -249,6 +249,26 @@ body::before {
   text-overflow: ellipsis;
 }
 
+.now__tags {
+  margin-top: clamp(6px, 1vh, 12px);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.now__tag {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 210, 90, 0.3);
+  background: rgba(255, 210, 90, 0.1);
+  color: #ffd25a;
+  font-size: clamp(10px, 1.2vh, 13px);
+  letter-spacing: 1px;
+}
+
 .now__bar {
   margin-top: clamp(12px, 2vh, 24px);
   height: 6px;
@@ -272,6 +292,55 @@ body::before {
   font-size: clamp(11px, 1.4vh, 15px);
   color: var(--dim-2);
   font-variant-numeric: tabular-nums;
+}
+
+.now__stem {
+  margin-top: clamp(8px, 1.4vh, 14px);
+  padding: 8px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 210, 90, 0.22);
+  background: rgba(255, 210, 90, 0.08);
+}
+
+.now__stem-text {
+  display: block;
+  font-size: clamp(11px, 1.3vh, 14px);
+  color: #ffd25a;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.now__stem-bar {
+  display: block;
+  margin-top: 6px;
+  height: 4px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.14);
+  overflow: hidden;
+}
+
+.now__stem-bar i {
+  display: block;
+  height: 100%;
+  width: 0;
+  border-radius: 4px;
+  background: linear-gradient(90deg, #ffd25a, #ff8fb0);
+  transition: width 0.25s linear;
+}
+
+.now__stem.is-error {
+  border-color: rgba(255, 120, 120, 0.35);
+  background: rgba(255, 120, 120, 0.1);
+}
+
+.now__stem.is-error .now__stem-text {
+  color: #ff9a9a;
+  white-space: normal;
+}
+
+.now__stem.is-error .now__stem-bar {
+  display: none;
 }
 
 /* 歌词 */
@@ -468,6 +537,19 @@ body::before {
   text-overflow: ellipsis;
 }
 
+.queue__stem-ready {
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid rgba(57, 224, 176, 0.35);
+  background: rgba(57, 224, 176, 0.12);
+  color: #39e0b0;
+  font-size: 0.68em;
+  font-style: normal;
+  font-weight: 500;
+  vertical-align: middle;
+}
+
 .queue__sub {
   margin: 2px 0 0;
   font-size: clamp(10px, 1.2vh, 13px);
@@ -475,6 +557,45 @@ body::before {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+.queue__stem {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 3px;
+}
+
+.queue__stem-text {
+  flex: none;
+  font-size: clamp(9px, 1.1vh, 12px);
+  color: #ffd25a;
+  white-space: nowrap;
+}
+
+.queue__stem.is-error .queue__stem-text {
+  color: #ff7b7b;
+}
+
+.queue__stem-bar {
+  flex: 1;
+  height: 3px;
+  max-width: 90px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+
+.queue__stem-bar i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #ffd25a, #ff9f43);
+  transition: width 0.2s ease;
+}
+
+.queue__stem.is-error .queue__stem-bar i {
+  background: #ff7b7b;
 }
 
 .queue__empty {
@@ -548,6 +669,41 @@ body::before {
 }
 
 /* ---------- 提示条 ---------- */
+
+.net-banner {
+  position: fixed;
+  top: clamp(8px, 1.6vh, 20px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 30;
+  max-width: 82vw;
+  padding: clamp(7px, 1vh, 12px) clamp(16px, 2vw, 28px);
+  border-radius: 999px;
+  font-size: clamp(12px, 1.5vh, 18px);
+  line-height: 1.45;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  backdrop-filter: blur(8px);
+  box-shadow: 0 16px 44px rgba(0, 0, 0, 0.5);
+  pointer-events: none;
+}
+.net-banner[hidden] {
+  display: none;
+}
+.net-banner--offline {
+  background: rgba(184, 52, 52, 0.94);
+  color: #fff;
+}
+.net-banner--reconnecting {
+  background: rgba(196, 138, 32, 0.95);
+  color: #1a1406;
+}
+.net-banner--online {
+  background: rgba(24, 150, 92, 0.94);
+  color: #fff;
+}
 
 .toast {
   position: fixed;
@@ -798,4 +954,14 @@ body::before {
   margin: 0;
   font-size: clamp(11px, 1.3vh, 15px);
   color: var(--dim-2);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

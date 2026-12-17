@@ -55,6 +55,7 @@ export const initGlobalData = () => {
     },
     player_status: {
       status: 'stoped',
+      isKtv: false,
       name: '',
       singer: '',
       albumName: '',

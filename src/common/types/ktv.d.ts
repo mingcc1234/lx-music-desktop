@@ -41,8 +41,63 @@ declare namespace LX {
       offset: number
     }
 
-    // 演唱声态：原唱 / 伴唱（L1 去人声）/ 导唱（伴唱 + 弱原唱）
+    // 演唱声态：原唱 / 伴唱（纯伴奏轨）/ 导唱（伴奏 + 低音量人声轨）
     type VocalMode = 'original' | 'cut' | 'guide'
+
+    interface StemUrls {
+      instrumental: string
+      vocal: string
+    }
+
+    interface StemReadyResult {
+      status: 'ready'
+      key: string
+      urls: StemUrls
+      duration: number
+      frames: number
+      sampleRate: number
+    }
+
+    interface StemNeedPcmResult {
+      status: 'need-pcm'
+      key: string
+      pcmPath: string
+    }
+
+    type StemPrepareResult = StemReadyResult | StemNeedPcmResult
+
+    interface StemEvent {
+      key: string
+      status: 'downloading-model' | 'processing' | 'ready' | 'error'
+      progress: number
+      phase?: string
+      message?: string
+    }
+
+    interface CacheInfo {
+      dir: string
+      usedBytes: number
+      maxBytes: number
+      songCount: number
+      stemCount: number
+      audioCount: number
+    }
+
+    interface CacheStatus {
+      key: string
+      audio: boolean
+      stem: boolean
+    }
+
+    type StemStage = 'idle' | 'caching' | 'preparing' | 'decoding' | 'downloading-model' | 'processing' | 'ready' | 'error'
+
+    // 下发到大屏/手机端的当前歌曲分轨进度
+    interface StemProgress {
+      musicId: string
+      status: StemStage
+      progress: number
+      message?: string
+    }
 
     // 麦克风混响预设：关闭 / 明亮 / 温暖 / 空旷
     type ReverbPreset = 'off' | 'bright' | 'warm' | 'hall'
@@ -83,6 +138,12 @@ declare namespace LX {
       playUrl: string
       // 是否正在录音
       recording: boolean
+      // 当前歌曲的伴奏分轨处理进度（无则 null）
+      stem: StemProgress | null
+      // 当前歌曲与已点队列各歌曲的伴奏分轨处理进度（按 musicId 索引，就绪/空闲的不在其中）
+      stems: Record<string, StemProgress>
+      // 当前演唱 / 已点队列 / 已唱历史中已有伴奏缓存的歌曲（按 musicId 索引，仅包含已就绪的）
+      stemReady: Record<string, boolean>
       // 最近一次演唱的娱乐评分（无则 null）
       lastScore: ScoreResult | null
     }
@@ -180,6 +241,19 @@ declare namespace LX {
     | Action<'recordingExport', { id: string }>
     | Action<'score', { score: number, pitchScore: number, rhythmScore: number, hitRate: number }>
     | Action<'scoreReset'>
+    | Action<'songs'>
+    | Action<'songsRevision'>
+    | Action<'stemPrepare', { musicInfo: LX.Music.MusicInfo }>
+    | Action<'stemRun', { musicInfo: LX.Music.MusicInfo, key: string, pcmPath: string, frames: number, sampleRate?: number }>
+    | Action<'stemCheck', { musicInfos: LX.Music.MusicInfo[] }>
+    | Action<'cacheCheck', { musicInfos: LX.Music.MusicInfo[] }>
+    | Action<'writeAudioCache', { musicInfo: LX.Music.MusicInfo, buffer: ArrayBuffer, mime: string }>
+    | Action<'cachedAudioUrl', { musicInfo: LX.Music.MusicInfo }>
+    | Action<'stemProgress', { stems: Record<string, StemProgress>, ready?: Record<string, boolean> }>
+    | Action<'cacheInfo'>
+    | Action<'cacheOpen'>
+    | Action<'cacheSetMax', { maxGb: number }>
+    | Action<'cacheClear'>
 
     interface LyricWord {
       // 相对整首歌的毫秒时间

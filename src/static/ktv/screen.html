@@ -9,22 +9,52 @@
     <link rel="icon" href="data:," />
     <link rel="stylesheet" href="./screen.css" />
     <style>
-      .stage__sound {
-        margin-left: 10px;
-        padding: 6px 12px;
-        border-radius: 999px;
-        border: 1px solid rgba(255, 255, 255, 0.22);
-        background: rgba(255, 255, 255, 0.06);
-        color: #cfd6ea;
-        font-size: 13px;
-        line-height: 1.2;
+      .sound-gate {
+        position: fixed;
+        inset: 0;
+        z-index: 9999;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        background: rgba(4, 6, 12, 0.72);
+        backdrop-filter: blur(6px);
         cursor: pointer;
-        white-space: nowrap;
       }
-      .stage__sound.is-on {
-        border-color: #ffd25a;
+      .sound-gate[hidden] {
+        display: none;
+      }
+      .sound-gate__card {
+        width: min(460px, 92vw);
+        padding: 28px 26px 24px;
+        border-radius: 20px;
+        border: 1px solid rgba(255, 210, 90, 0.35);
+        background: #121524;
+        box-shadow: 0 24px 70px rgba(0, 0, 0, 0.55);
+        text-align: center;
+      }
+      .sound-gate__title {
+        margin: 0 0 10px;
         color: #ffd25a;
-        background: rgba(255, 210, 90, 0.12);
+        font-size: 22px;
+        font-weight: 700;
+      }
+      .sound-gate__desc {
+        margin: 0 0 20px;
+        color: #b9c1d9;
+        font-size: 14px;
+        line-height: 1.6;
+      }
+      .sound-gate__btn {
+        width: 100%;
+        padding: 14px 18px;
+        border: none;
+        border-radius: 999px;
+        background: linear-gradient(135deg, #ffd25a, #ff9f43);
+        color: #1a1406;
+        font-size: 16px;
+        font-weight: 700;
+        cursor: pointer;
       }
       .stage__sound-device {
         margin-left: 8px;
@@ -45,6 +75,7 @@
     </style>
   </head>
   <body>
+    <div id="net-banner" class="net-banner" role="status" aria-live="polite" hidden></div>
     <section class="stage" id="stage">
       <div class="spectrum" id="spectrum" aria-hidden="true"></div>
       <header class="stage__top">
@@ -56,7 +87,6 @@
           <span class="stage__dot" aria-hidden="true"></span>
           <span id="host-name">家庭K歌</span>
         </div>
-        <button class="stage__sound" id="sound-toggle" type="button" hidden>本屏出声</button>
         <select class="stage__sound-device" id="sound-device" hidden aria-label="浏览器输出设备"></select>
         <span class="stage__rec" id="rec-indicator" hidden>● 录音中</span>
         <div class="stage__clock" id="clock">--:--</div>
@@ -71,8 +101,13 @@
           </p>
           <h1 class="now__title" id="now-title">今晚的家庭演唱会</h1>
           <p class="now__meta" id="now-meta">手机扫码，点一首歌热热场子</p>
+          <div class="now__tags" id="now-tags" hidden></div>
           <div class="now__bar"><i id="now-progress"></i></div>
           <div class="now__time"><span id="now-cur">00:00</span><span id="now-dur">00:00</span></div>
+          <div class="now__stem" id="now-stem" hidden>
+            <span class="now__stem-text" id="now-stem-text">伴奏分轨准备中…</span>
+            <span class="now__stem-bar"><i id="now-stem-progress"></i></span>
+          </div>
           <div class="pitch" id="pitch" hidden>
             <span class="pitch__label">实时音高</span>
             <div class="pitch__track"><i class="pitch__dot" id="pitch-dot"></i></div>
@@ -122,6 +157,14 @@
       <p class="qr-dock__url" id="qr-url"></p>
       <p class="qr-dock__tip">手机相机扫一扫 · 或直接打开固定网址就能点歌</p>
     </aside>
+
+    <div class="sound-gate" id="sound-gate" hidden>
+      <div class="sound-gate__card">
+        <p class="sound-gate__title">大屏需要点击后才能发出声音</p>
+        <p class="sound-gate__desc">浏览器限制了自动播放，点击下方按钮即可开启大屏声音。</p>
+        <button class="sound-gate__btn" id="sound-gate-btn" type="button">点击开启大屏声音</button>
+      </div>
+    </div>
 
     <div class="toast" id="toast" hidden></div>
 

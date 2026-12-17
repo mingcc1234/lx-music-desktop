@@ -10,6 +10,7 @@
     <link rel="stylesheet" href="./style.css" />
   </head>
   <body>
+    <div id="net-banner" class="net-banner" role="status" aria-live="polite" hidden></div>
     <section id="join-view" class="join" hidden>
       <div class="join__inner">
         <div class="brand">
@@ -64,6 +65,10 @@
           <p class="hero__song" id="hero-song">还没有人唱歌</p>
           <p class="hero__meta" id="hero-meta">点一首歌，热热场子</p>
           <p class="hero__next" id="hero-next" hidden></p>
+          <div class="hero__stem" id="hero-stem" hidden>
+            <span class="hero__stem-text" id="hero-stem-text">伴奏分轨准备中…</span>
+            <span class="hero__stem-bar"><i id="hero-stem-progress"></i></span>
+          </div>
           <div class="hero__bar"><div class="hero__bar-inner" id="hero-progress"></div></div>
           <div class="hero__time"><span id="hero-cur">00:00</span><span id="hero-dur">00:00</span></div>
         </div>
@@ -238,15 +243,11 @@
           <span class="vocal-ctrl__label">发声渠道</span>
           <div class="seg seg--fill" id="output-seg">
             <button class="seg__btn is-active" type="button" data-output="desktop">电脑</button>
-            <button class="seg__btn" type="button" data-output="both">同时</button>
-            <button class="seg__btn" type="button" data-output="browser">本机浏览器</button>
+            <button class="seg__btn" type="button" data-output="both">电脑 + 大屏</button>
+            <button class="seg__btn" type="button" data-output="browser">仅大屏</button>
           </div>
         </div>
-        <div class="vocal-ctrl__row" id="output-device-row" hidden>
-          <span class="vocal-ctrl__label">输出设备</span>
-          <select id="output-device" class="output-ctrl__select" aria-label="浏览器输出设备"></select>
-        </div>
-        <p class="vocal-ctrl__hint" id="output-hint">电脑发声：用电脑输出设备播放；本机浏览器：用这台手机的浏览器播放伴奏。</p>
+        <p class="vocal-ctrl__hint" id="output-hint">电脑：仅电脑发声；电脑 + 大屏：电脑与大屏浏览器同时发声；仅大屏：只由大屏浏览器发声。手机不发声，大屏若需点击才能出声会弹框提示。</p>
       </div>
 
       <div class="lyric-ctrl">
@@ -285,7 +286,8 @@
             <button class="stepper__btn" type="button" data-guide="up" aria-label="导唱原音增大">+</button>
           </div>
         </div>
-        <p class="vocal-ctrl__hint">伴唱为实时去除人声，效果因歌曲而异；导唱会保留少量原唱带你跟唱。</p>
+        <p class="vocal-ctrl__hint">伴唱使用 AI 分轨提取伴奏，首次处理需等待；导唱会保留少量原唱带你跟唱。</p>
+        <p class="vocal-ctrl__stem" id="sheet-stem" hidden></p>
       </div>
 
       <div class="pitch-ctrl">

@@ -13,6 +13,8 @@
   var MAX_FAVORITES = 30
   var CLIENT_KEY = 'lx_ktv_phone_client_id'
   var SINK_KEY = 'lx_ktv_phone_sink_id'
+  var SNAPSHOT_KEY = 'lx_ktv_last_snapshot'
+  var SNAPSHOT_SAVE_DELAY = 800
   var SOURCE_LABEL = { kw: '酷我', kg: '酷狗', tx: 'QQ', wy: '网易', mg: '咪咕', local: '本地' }
   // 导唱模式下原唱残留占比可选档位（与主进程一致）
   var GUIDE_LEVELS = [0, 0.15, 0.3, 0.5]
@@ -25,6 +27,11 @@
     searchList: [],
     favorites: [],
     ws: null,
+    wsConnected: false,
+    online: typeof navigator === 'undefined' ? true : navigator.onLine !== false,
+    connectionState: '',
+    autoJoin: false,
+    joinRetryTimer: null,
     retry: 0,
     retryTimer: null,
     seekDragging: false,
@@ -61,6 +68,12 @@
     reverb: 'off',
     // 录音：主机是否正在录音 + 录音列表
     recording: false,
+    // 当前歌曲伴奏分轨处理进度
+    stem: null,
+    // 当前歌曲与已点队列各歌曲的伴奏分轨进度（按 musicId 索引）
+    stems: {},
+    // 已有伴奏缓存的歌曲（按 musicId 索引，仅记录已就绪的）
+    stemReady: {},
     recordings: [],
     recordingsLoaded: false,
     recordingsLoading: false,
@@ -114,6 +127,10 @@
     dom.heroProgress = $('hero-progress')
     dom.heroCur = $('hero-cur')
     dom.heroDur = $('hero-dur')
+    dom.heroStem = $('hero-stem')
+    dom.heroStemText = $('hero-stem-text')
+    dom.heroStemProgress = $('hero-stem-progress')
+    dom.sheetStem = $('sheet-stem')
 
     dom.tabSearch = $('tab-search')
     dom.tabHot = $('tab-hot')
@@ -189,6 +206,7 @@
     dom.outputHint = $('output-hint')
 
     dom.toast = $('toast')
+    dom.netBanner = $('net-banner')
     dom.playButtons = document.querySelectorAll('[data-control="toggle"]')
   }
 
@@ -206,12 +224,19 @@
     options = options || {}
     var headers = { 'Content-Type': 'application/json' }
     if (app.token) headers.Authorization = 'Bearer ' + app.token
-    return fetch('/ktv/api' + path, {
+    var request = fetch('/ktv/api' + path, {
       method: options.method || 'GET',
       headers: headers,
       body: options.body ? JSON.stringify(options.body) : undefined,
       cache: 'no-store',
-    }).then(function (res) {
+    }).catch(function () {
+      // 避免把原始 Failed to fetch 暴露给用户，并提示当前处于断网/重连状态
+      var netError = new Error('网络已断开，正在重连…')
+      netError.code = 'network'
+      markConnectionLost()
+      throw netError
+    })
+    return request.then(function (res) {
       return res.json().catch(function () {
         return { ok: false, message: '服务器返回异常' }
       }).then(function (data) {
@@ -232,6 +257,82 @@
         return data.data === undefined ? data : data.data
       })
     })
+  }
+
+  function markConnectionLost() {
+    if (!app.token) return
+    if (navigator.onLine === false) {
+      app.online = false
+      setConnectionState('offline')
+    } else if (!app.wsConnected) {
+      setConnectionState('reconnecting')
+    }
+  }
+
+  var netBannerTimer = null
+  var snapshotSaveTimer = null
+
+  function updateNetBanner(state, text) {
+    app.connectionState = state
+    if (!dom.netBanner) return
+    if (!state) {
+      dom.netBanner.hidden = true
+      dom.netBanner.textContent = ''
+      dom.netBanner.className = 'net-banner'
+      return
+    }
+    dom.netBanner.hidden = false
+    dom.netBanner.textContent = text || ''
+    dom.netBanner.className = 'net-banner net-banner--' + state
+  }
+
+  function setConnectionState(state) {
+    if (netBannerTimer) {
+      clearTimeout(netBannerTimer)
+      netBannerTimer = null
+    }
+    if (state === 'online') {
+      updateNetBanner('online', '已重新连接')
+      netBannerTimer = setTimeout(function () {
+        netBannerTimer = null
+        if (app.wsConnected && app.online) updateNetBanner('', '')
+      }, 1800)
+      return
+    }
+    if (state === 'offline') {
+      updateNetBanner('offline', '网络已断开，恢复后会自动重连')
+      return
+    }
+    if (state === 'reconnecting') {
+      updateNetBanner('reconnecting', '已断开与电脑的连接，正在重连…')
+      return
+    }
+    updateNetBanner('', '')
+  }
+
+  function saveCachedSnapshot() {
+    try {
+      if (app.snapshot) localStorage.setItem(SNAPSHOT_KEY, JSON.stringify(app.snapshot))
+    } catch (e) {}
+  }
+
+  function scheduleSnapshotSave() {
+    if (snapshotSaveTimer) return
+    snapshotSaveTimer = setTimeout(function () {
+      snapshotSaveTimer = null
+      saveCachedSnapshot()
+    }, SNAPSHOT_SAVE_DELAY)
+  }
+
+  function loadCachedSnapshot() {
+    try {
+      var raw = localStorage.getItem(SNAPSHOT_KEY)
+      if (!raw) return null
+      var data = JSON.parse(raw)
+      return data && typeof data === 'object' ? data : null
+    } catch (e) {
+      return null
+    }
   }
 
   function toast(text) {
@@ -273,6 +374,29 @@
     } catch (e) {}
   }
 
+  // 收藏同步到主机：主机据此把收藏歌曲纳入缓存列表，并在空闲时自动分轨
+  function syncFavoritesToHost() {
+    if (!app.token) return
+    api('/favorites', { method: 'POST', body: { list: app.favorites } }).catch(function () {})
+  }
+
+  // 本机没有收藏时从主机拉取已保存的收藏（换手机或清过浏览器缓存也能找回）
+  function syncFavoritesWithHost() {
+    if (!app.token) return
+    if (app.favorites.length) {
+      syncFavoritesToHost()
+      return
+    }
+    api('/favorites').then(function (list) {
+      if (!Array.isArray(list) || !list.length || app.favorites.length) return
+      app.favorites = list.slice(0, MAX_FAVORITES)
+      saveFavorites()
+      renderFavorites()
+      renderResults()
+      renderHot()
+    }).catch(function () {})
+  }
+
   function isFavorite(musicInfo) {
     return !!musicInfo && app.favorites.some(function (item) {
       return item.id === musicInfo.id
@@ -291,6 +415,7 @@
       toast('已收藏，可在「收藏」里一键点歌')
     }
     saveFavorites()
+    syncFavoritesToHost()
     renderFavorites()
     renderResults()
   }
@@ -347,11 +472,36 @@
     return node
   }
 
+  /* ---------- 伴奏缓存提示 ---------- */
+
+  function mergeStemReady(map) {
+    if (!map || typeof map !== 'object') return false
+    var changed = false
+    for (var key in map) {
+      if (Object.prototype.hasOwnProperty.call(map, key) && map[key] && !app.stemReady[key]) {
+        app.stemReady[key] = true
+        changed = true
+      }
+    }
+    return changed
+  }
+
+  function isStemReady(musicInfo) {
+    return !!(musicInfo && musicInfo.id && app.stemReady[musicInfo.id])
+  }
+
+  function appendStemTag(nameEl, musicInfo) {
+    if (!nameEl || !isStemReady(musicInfo)) return nameEl
+    nameEl.appendChild(el('em', 'tag tag--stem', '有伴奏'))
+    return nameEl
+  }
+
   function showJoin(message) {
     closeSheet(true)
     dom.joinView.hidden = false
     dom.mainView.hidden = true
     dom.remoteDock.hidden = true
+    if (dom.netBanner) dom.netBanner.hidden = true
     dom.joinError.textContent = message || ''
     if (app.nickname) dom.nicknameInput.value = app.nickname
     else if (dom.nicknameInput.value) app.nickname = dom.nicknameInput.value
@@ -363,6 +513,7 @@
     dom.remoteDock.hidden = false
     dom.myNickname.textContent = app.nickname ? '我是 ' + app.nickname : '我是家人'
     refreshIndexCounts()
+    syncFavoritesWithHost()
   }
 
   // 首次进入时自动生成一个家人昵称并记住：固定网址无需输入昵称即可进入
@@ -385,8 +536,21 @@
     app.rejoinPromise = task
     task.then(function () {
       if (app.rejoinPromise === task) app.rejoinPromise = null
+      app.autoJoin = false
+      if (app.joinRetryTimer) {
+        clearTimeout(app.joinRetryTimer)
+        app.joinRetryTimer = null
+      }
     }, function (err) {
       if (app.rejoinPromise === task) app.rejoinPromise = null
+      if (err && err.code === 'network') {
+        app.online = navigator.onLine !== false
+        app.autoJoin = true
+        setConnectionState(app.online ? 'reconnecting' : 'offline')
+        if (!app.snapshot) showJoin('连不上电脑，请确认同一 Wi-Fi 且电脑端 K歌 已开启，正在自动重试…')
+        scheduleJoinRetry()
+        return
+      }
       // 例如电脑端开启了「只允许扫码进入」：给出可操作的提示，引导扫码
       showJoin(err && err.message ? err.message : '请扫描屏幕上的二维码进入')
     })
@@ -413,6 +577,11 @@
       app.nickname = nickname
       localStorage.setItem(TOKEN_KEY, app.token)
       localStorage.setItem(NICKNAME_KEY, nickname)
+      app.autoJoin = false
+      if (app.joinRetryTimer) {
+        clearTimeout(app.joinRetryTimer)
+        app.joinRetryTimer = null
+      }
       if (data.session) app.snapshot = data.session
       showMain()
       render()
@@ -441,11 +610,72 @@
     return api('/session').then(function (session) {
       app.snapshot = session
       render()
-    }).catch(function () {})
+      scheduleSnapshotSave()
+    }).catch(function (err) {
+      if (err && err.code === 'network') markConnectionLost()
+    })
   }
 
-  // 首屏加载会话失败：限流时保留登录态稍后重试，避免被误判为掉线而反复重登
+  // 断网/主机不可达时的重连调度：只在有 token 时重连，恢复在线后自动拉取会话并重连 WS
+  function scheduleReconnect(delay) {
+    if (app.retryTimer || !app.token) return
+    app.retryTimer = setTimeout(function () {
+      app.retryTimer = null
+      if (!app.token) return
+      if (navigator.onLine === false) {
+        app.online = false
+        setConnectionState('offline')
+        scheduleReconnect(4000)
+        return
+      }
+      app.online = true
+      setConnectionState('reconnecting')
+      loadSession().catch(function (err) {
+        if (err && err.code === 'network') {
+          app.retry = Math.min(app.retry + 1, 4)
+          scheduleReconnect(Math.min(MAX_RETRY_DELAY, 1500 * Math.pow(2, Math.min(app.retry, 3))))
+          return
+        }
+        if (err && err.code === 'token_invalid') {
+          ensureJoined().catch(function () {})
+          return
+        }
+        scheduleReconnect(2000)
+      })
+    }, delay || 1500)
+  }
+
+  function scheduleJoinRetry() {
+    if (app.joinRetryTimer || !app.autoJoin || app.token) return
+    app.joinRetryTimer = setTimeout(function () {
+      app.joinRetryTimer = null
+      if (!app.autoJoin || app.token) return
+      if (navigator.onLine === false) {
+        scheduleJoinRetry()
+        return
+      }
+      ensureJoined().catch(function () {})
+    }, 3000)
+  }
+
+  // 首屏加载会话失败：限流时保留登录态稍后重试；断网时保留登录态与缓存界面等待重连
   function handleSessionLoadError(err) {
+    if (err && err.code === 'network') {
+      app.online = navigator.onLine !== false
+      setConnectionState(app.online ? 'reconnecting' : 'offline')
+      if (app.snapshot) {
+        scheduleReconnect(2000)
+        return
+      }
+      showJoin('连不上电脑，请确认同一 Wi-Fi 且电脑端 K歌 已开启，正在自动重试…')
+      if (app.token) {
+        scheduleReconnect(2000)
+      } else {
+        app.autoJoin = true
+        scheduleJoinRetry()
+      }
+      return
+    }
     if (err && err.rateLimited) {
       setTimeout(function () {
         loadSession().catch(handleSessionLoadError)
@@ -457,6 +687,7 @@
   }
 
   function closeWs() {
+    app.wsConnected = false
     if (app.retryTimer) {
       clearTimeout(app.retryTimer)
       app.retryTimer = null
@@ -475,9 +706,15 @@
     var ws = new WebSocket(protocol + '://' + location.host + '/ktv/ws?k=' + encodeURIComponent(app.token))
     app.ws = ws
     ws.onopen = function () {
+      app.wsConnected = true
       app.retry = 0
+      app.online = true
+      setConnectionState('online')
       // 重连后主动拉取一次会话，避免按钮停留在断线前的旧状态
       refreshSession()
+      refreshIndexCounts()
+      syncFavoritesWithHost()
+      scheduleSnapshotSave()
     }
     ws.onmessage = function (event) {
       var message
@@ -490,14 +727,13 @@
     }
     ws.onclose = function () {
       app.ws = null
+      app.wsConnected = false
       if (!app.token) return
+      app.online = navigator.onLine !== false
       app.retry += 1
+      setConnectionState(app.online ? 'reconnecting' : 'offline')
       var delay = Math.min(MAX_RETRY_DELAY, 1000 * Math.pow(2, app.retry - 1))
-      app.retryTimer = setTimeout(function () {
-        loadSession().catch(function () {
-          connectWs()
-        })
-      }, delay)
+      scheduleReconnect(delay)
     }
   }
 
@@ -508,34 +744,51 @@
       case 'snapshot':
         app.snapshot = message.data
         render()
+        scheduleSnapshotSave()
         break
       case 'state':
         app.snapshot.state = message.data
         renderNowPlaying()
         break
+      case 'nowPlaying':
+        app.snapshot.nowPlaying = message.data || null
+        renderNowPlaying()
+        scheduleSnapshotSave()
+        break
       case 'queue':
         app.snapshot.queue = message.data
         renderQueue()
         renderNowPlaying()
+        scheduleSnapshotSave()
         break
       case 'history':
         app.snapshot.history = message.data
         renderHistory()
+        scheduleSnapshotSave()
         break
       case 'lyric':
         app.lyric = message.data || app.lyric
+        if (app.snapshot) app.snapshot.lyric = message.data || app.snapshot.lyric
         renderLyricControls()
+        scheduleSnapshotSave()
         break
       case 'vocal':
         app.vocal = {
           mode: (message.data && message.data.mode) || 'original',
           guideLevel: message.data && typeof message.data.guideLevel === 'number' ? message.data.guideLevel : app.vocal.guideLevel,
         }
+        if (app.snapshot) {
+          app.snapshot.vocalMode = app.vocal.mode
+          app.snapshot.guideLevel = app.vocal.guideLevel
+        }
         renderVocalControls()
+        scheduleSnapshotSave()
         break
       case 'pitch':
         app.pitch = Math.round(Number(message.data && message.data.semitones) || 0)
+        if (app.snapshot) app.snapshot.pitch = app.pitch
         renderPitchControl()
+        scheduleSnapshotSave()
         break
       case 'mic':
         app.mic = {
@@ -543,17 +796,53 @@
           muted: !!(message.data && message.data.muted),
           musicVolume: message.data && typeof message.data.musicVolume === 'number' ? message.data.musicVolume : app.mic.musicVolume,
         }
+        if (app.snapshot) {
+          app.snapshot.micVolume = app.mic.volume
+          app.snapshot.micMuted = app.mic.muted
+          app.snapshot.musicVolume = app.mic.musicVolume
+        }
         renderMicControls()
+        scheduleSnapshotSave()
         break
       case 'reverb':
         app.reverb = (message.data && message.data.preset) || 'off'
+        if (app.snapshot) app.snapshot.reverb = app.reverb
         renderReverbControl()
+        scheduleSnapshotSave()
         break
       case 'recording':
         app.recording = !!(message.data && message.data.recording)
         renderRecordControl()
         // 刚录完一首：若已打开录音页就顺手刷新列表
         if (!app.recording && app.recordingsLoaded) loadRecordings(true)
+        break
+      case 'recordings':
+        // 录音文件保存完成：已打开录音页时刷新，避免停止瞬间列表还没写完
+        if (app.recordingsLoaded) loadRecordings(true)
+        break
+      case 'stem':
+        if (message.data && message.data.stems) {
+          app.stems = message.data.stems || {}
+          app.stem = message.data.stem || null
+          if (app.snapshot) {
+            app.snapshot.stem = app.stem
+            app.snapshot.stems = app.stems
+          }
+          var readyChanged = mergeStemReady(message.data.stemReady)
+          scheduleSnapshotSave()
+          renderStemProgress()
+          renderQueue()
+          if (readyChanged) {
+            renderHistory()
+            renderFavorites()
+            renderResults()
+            renderHot()
+            renderNowPlaying()
+          }
+        } else {
+          app.stem = message.data || null
+          renderStemProgress()
+        }
         break
       case 'playback':
         app.playbackOwner = (message.data && message.data.owner) || 'desktop'
@@ -566,6 +855,7 @@
         renderOutputControls()
         renderRecordControl()
         syncAudio()
+        scheduleSnapshotSave()
         break
       case 'action':
         handlePlaybackAction(message.data)
@@ -655,6 +945,9 @@
     if (typeof app.snapshot.musicVolume === 'number') app.mic.musicVolume = app.snapshot.musicVolume
     if (app.snapshot.reverb) app.reverb = app.snapshot.reverb
     app.recording = !!app.snapshot.recording
+    app.stem = app.snapshot.stem || null
+    app.stems = app.snapshot.stems || {}
+    mergeStemReady(app.snapshot.stemReady)
     if (app.snapshot.playbackOwner) app.playbackOwner = app.snapshot.playbackOwner
     app.playbackClientId = app.snapshot.browserClientId || ''
     renderLyricControls()
@@ -667,6 +960,56 @@
     renderNowPlaying()
     renderQueue()
     renderHistory()
+    renderStemProgress()
+  }
+
+  function formatStemView(stem) {
+    if (!stem) return null
+    var status = stem.status
+    if (status === 'ready' || status === 'idle') return null
+    var raw = Number(stem.progress)
+    var percent = isFinite(raw) ? Math.max(0, Math.min(100, Math.round(raw * 100))) : 0
+    var text = ''
+    if (status === 'caching') text = '正在缓存原曲 ' + percent + '%'
+    else if (status === 'downloading-model') text = '伴奏模型下载中 ' + percent + '%'
+    else if (status === 'decoding') text = '正在解码音频，准备分轨…'
+    else if (status === 'processing') text = '伴奏分轨处理中 ' + percent + '%'
+    else if (status === 'preparing') text = '伴奏分轨准备中…'
+    else if (status === 'error') text = '伴奏分轨失败：' + (stem.message || '请稍后重试')
+    else return null
+    return { text: text, percent: percent, error: status === 'error' }
+  }
+
+  function getStemView(stem) {
+    if (!stem) return null
+    var nowPlaying = app.snapshot && app.snapshot.nowPlaying
+    var musicId = nowPlaying && nowPlaying.musicInfo && nowPlaying.musicInfo.id
+    if (musicId && stem.musicId && musicId !== stem.musicId) return null
+    return formatStemView(stem)
+  }
+
+  function getQueueStemView(musicInfo) {
+    if (!musicInfo || !musicInfo.id || !app.stems) return null
+    return formatStemView(app.stems[musicInfo.id])
+  }
+
+  function renderStemProgress() {
+    var view = getStemView(app.stem)
+    if (dom.heroStem) {
+      dom.heroStem.hidden = !view
+      if (view) {
+        dom.heroStem.classList.toggle('is-error', !!view.error)
+        dom.heroStemText.textContent = view.text
+        dom.heroStemProgress.style.width = (view.error ? 100 : view.percent) + '%'
+      }
+    }
+    if (dom.sheetStem) {
+      dom.sheetStem.hidden = !view
+      if (view) {
+        dom.sheetStem.classList.toggle('is-error', !!view.error)
+        dom.sheetStem.textContent = view.text
+      }
+    }
   }
 
   // 手机端遥控面板里的歌词字号 / 偏移显示
@@ -772,7 +1115,8 @@
   }
 
   function isPhoneBrowserActive() {
-    return app.playbackOwner === 'browser' && !!app.clientId && app.playbackClientId === app.clientId
+    // 手机端不参与发声：只有电脑与电视大屏浏览器可以出声
+    return false
   }
 
   function supportsOutputDeviceSelect() {
@@ -811,13 +1155,11 @@
     updateOutputDeviceSelect()
     if (dom.outputHint) {
       if (owner === 'desktop') {
-        dom.outputHint.textContent = '当前由电脑播放器通过电脑输出设备发声。'
+        dom.outputHint.textContent = '当前由电脑播放器发声；手机不发声。'
       } else if (owner === 'both') {
-        dom.outputHint.textContent = '当前电脑与大屏浏览器同时发声（电脑 + 大屏，低延迟）。想只用这台手机出声，选「本机浏览器」。'
-      } else if (active) {
-        dom.outputHint.textContent = '当前由这台手机的浏览器发声，可在上方选择浏览器输出设备。'
+        dom.outputHint.textContent = '当前电脑与大屏浏览器同时发声；手机不发声。'
       } else {
-        dom.outputHint.textContent = '当前由大屏浏览器发声；点「本机浏览器」可改由这台手机播放。'
+        dom.outputHint.textContent = '当前由大屏浏览器发声；手机不发声。'
       }
     }
   }
@@ -1039,42 +1381,31 @@
       })
       return
     }
-    if (owner !== 'browser' || isPhoneBrowserActive()) return
-    var snapshot = app.snapshot
-    var audio = ensureAudio()
-    var state = getState()
-    applyAudioVolume(audio, state)
-    var nowPlaying = snapshot.nowPlaying
-    var queueId = (nowPlaying && nowPlaying.queueId) || ''
-    app.playbackOwner = 'browser'
-    app.playbackClientId = app.clientId
-    snapshot.playbackOwner = 'browser'
-    snapshot.browserClientId = app.clientId
-    snapshot.playUrl = queueId ? ('/ktv/audio/' + encodeURIComponent(queueId)) : ''
-    if (queueId) {
-      app.audioQueueId = queueId
-      app.audioPendingSeek = Number(state.progress) > 1 ? Number(state.progress) : 0
-      audio.src = snapshot.playUrl + '?k=' + encodeURIComponent(app.token)
-      audio.load()
-      var promise = audio.play()
-      if (promise && promise.catch) promise.catch(function () { app.audioBlocked = true })
-    }
-    renderOutputControls()
-    renderRecordControl()
-    api('/playback', { method: 'POST', body: { owner: 'browser', clientId: app.clientId } }).then(function () {
-      toast(queueId ? '已切换为这台手机浏览器发声' : '已切换为浏览器发声，下一首将在这台手机播放')
-    }).catch(function (err) {
-      if (app.audio) app.audio.pause()
+    // 仅大屏浏览器发声：手机不出声，只负责下发切换
+    if (owner === 'browser') {
+      if (app.playbackOwner === 'browser') return
+      var prevOwner = app.playbackOwner
+      if (app.audio && !app.audio.paused) app.audio.pause()
       app.audioQueueId = null
-      app.playbackOwner = 'desktop'
+      app.playbackOwner = 'browser'
       app.playbackClientId = ''
-      snapshot.playbackOwner = 'desktop'
-      snapshot.browserClientId = ''
-      snapshot.playUrl = ''
-      syncAudio()
+      app.snapshot.playbackOwner = 'browser'
+      app.snapshot.browserClientId = ''
+      app.snapshot.playUrl = ''
+      renderOutputControls()
       renderRecordControl()
-      toast(err.message || '切换失败')
-    })
+      api('/playback', { method: 'POST', body: { owner: 'browser' } }).then(function () {
+        toast('已切换为仅大屏浏览器发声')
+      }).catch(function (err) {
+        app.playbackOwner = prevOwner
+        app.snapshot.playbackOwner = prevOwner
+        renderOutputControls()
+        renderRecordControl()
+        toast(err.message || '切换失败')
+        refreshSession().catch(function () {})
+      })
+      return
+    }
   }
 
   /* ---------- 录音（只存在电脑上；仅桌面发声模式可用） ---------- */
@@ -1083,9 +1414,9 @@
     if (!dom.btnRecord) return
     dom.btnRecord.textContent = app.recording ? '停止录音' : '开始录音'
     dom.btnRecord.classList.toggle('is-active', app.recording)
-    // 浏览器发声模式下电脑不产生声音，无法录音
+    // 仅大屏浏览器发声时电脑不产生声音，无法录音
     dom.btnRecord.disabled = app.playbackOwner === 'browser'
-    dom.btnRecord.title = app.playbackOwner === 'browser' ? '当前是浏览器出声，无法录音' : ''
+    dom.btnRecord.title = app.playbackOwner === 'browser' ? '当前由大屏浏览器出声，电脑无法录音' : ''
   }
 
   function loadRecordings(silent) {
@@ -1176,32 +1507,45 @@
     })
   }
 
-  // 用内置浏览器播放录音：再次点击可停止
+  // 用内置浏览器播放录音：再次点击可停止；点另一条会先停掉当前播放
   var recordingAudio = null
+  var recordingAudioId = ''
+  var recordingButton = null
+  function stopRecordingPlayback() {
+    recordingAudioId = ''
+    if (recordingAudio && !recordingAudio.paused) recordingAudio.pause()
+    if (recordingButton) recordingButton.textContent = '回放'
+    recordingButton = null
+  }
   function playRecording(item, button) {
-    if (recordingAudio && !recordingAudio.paused) {
-      recordingAudio.pause()
-      recordingAudio = null
-      if (button) button.textContent = '回放'
-      return
+    var playingSame = recordingAudioId === item.id && recordingAudio && !recordingAudio.paused
+    stopRecordingPlayback()
+    if (playingSame) return
+    if (!recordingAudio) {
+      recordingAudio = new Audio()
+      recordingAudio.onended = function () {
+        stopRecordingPlayback()
+      }
+      recordingAudio.onerror = function () {
+        stopRecordingPlayback()
+      }
     }
-    if (!recordingAudio) recordingAudio = new Audio()
+    recordingAudioId = item.id
+    recordingButton = button
+    if (button) button.textContent = '停止'
     var url = '/ktv/recording/' + encodeURIComponent(item.id) + '?k=' + encodeURIComponent(app.token)
     recordingAudio.src = url
     recordingAudio.play().then(function () {
-      if (button) button.textContent = '停止'
       toast('正在回放：' + ((item.musicInfo && item.musicInfo.name) || '录音'))
     }).catch(function () {
+      stopRecordingPlayback()
       toast('回放失败，可先导出到电脑再播放')
     })
-    recordingAudio.onended = function () {
-      if (button) button.textContent = '回放'
-    }
   }
 
   function toggleRecord() {
     if (app.playbackOwner === 'browser') {
-      toast('当前是浏览器出声，无法录音；请切回电脑出声')
+      toast('当前由大屏浏览器出声，电脑无法录音；请切回电脑或同时发声')
       return
     }
     var target = !app.recording
@@ -1252,6 +1596,7 @@
 
     dom.sheetSong.textContent = title
     dom.sheetSinger.textContent = [singer, requester].filter(Boolean).join(' · ') || '等待点歌'
+    renderStemProgress()
 
     var duration = state.duration || 0
     var progress = Math.min(state.progress || 0, duration || Infinity)
@@ -1314,8 +1659,20 @@
       name.appendChild(el('span', '', musicInfo.name || '未知歌曲'))
       if (isCurrent) name.appendChild(el('em', 'tag', '演唱中'))
       if (item.unavailable) name.appendChild(el('em', 'tag', '暂不可播'))
+      appendStemTag(name, musicInfo)
       meta.appendChild(name)
       meta.appendChild(el('p', 'row__sub', [musicInfo.singer || '未知歌手', (item.requestedBy || '家人') + ' 点的'].join(' · ')))
+      var stemView = getQueueStemView(musicInfo)
+      if (stemView) {
+        var stemBox = el('div', 'row__stem' + (stemView.error ? ' is-error' : ''))
+        stemBox.appendChild(el('span', 'row__stem-text', stemView.text))
+        var stemBar = el('span', 'row__stem-bar')
+        var stemFill = el('i')
+        stemFill.style.width = (stemView.error ? 100 : stemView.percent) + '%'
+        stemBar.appendChild(stemFill)
+        stemBox.appendChild(stemBar)
+        meta.appendChild(stemBox)
+      }
       row.appendChild(meta)
 
       var actions = el('div', 'row__actions')
@@ -1361,7 +1718,10 @@
       row.appendChild(el('span', 'row__cover', SOURCE_LABEL[musicInfo.source] || '♪'))
 
       var meta = el('div', 'row__meta')
-      meta.appendChild(el('p', 'row__name', musicInfo.name || '未知歌曲'))
+      var historyName = el('p', 'row__name')
+      historyName.appendChild(el('span', '', musicInfo.name || '未知歌曲'))
+      appendStemTag(historyName, musicInfo)
+      meta.appendChild(historyName)
       meta.appendChild(el('p', 'row__sub', [musicInfo.singer || '未知歌手', (item.requestedBy || '家人') + ' 唱的'].join(' · ')))
       row.appendChild(meta)
 
@@ -1391,7 +1751,10 @@
       row.appendChild(el('span', 'row__cover', SOURCE_LABEL[musicInfo.source] || '♪'))
 
       var meta = el('div', 'row__meta')
-      meta.appendChild(el('p', 'row__name', musicInfo.name || '未知歌曲'))
+      var favName = el('p', 'row__name')
+      favName.appendChild(el('span', '', musicInfo.name || '未知歌曲'))
+      appendStemTag(favName, musicInfo)
+      meta.appendChild(favName)
       meta.appendChild(el('p', 'row__sub', [musicInfo.singer, musicInfo.interval].filter(Boolean).join(' · ') || '未知歌手'))
       row.appendChild(meta)
 
@@ -1440,7 +1803,7 @@
   }
 
   function refreshIndexCounts() {
-    api('/songs').then(function (data) {
+    api('/songs?counts=1').then(function (data) {
       app.indexCounts = (data && data.counts) || {}
       applyAzCounts()
     }).catch(function () {})
@@ -1469,6 +1832,7 @@
     api('/songs?initial=' + encodeURIComponent(letter)).then(function (data) {
       app.indexList = (data && data.items) || []
       app.indexCounts = (data && data.counts) || {}
+      mergeStemReady(data && data.stems)
       applyAzCounts()
       renderResults()
       updateIndexStatus()
@@ -1483,7 +1847,7 @@
   function updateIndexStatus() {
     var label = app.indexLetter === '#' ? '其它' : app.indexLetter
     if (!app.indexList.length) {
-      dom.searchStatus.textContent = '还没有「' + label + '」开头的歌，先搜一次喜欢的歌，下次点首字母就能找到'
+      dom.searchStatus.textContent = '还没有「' + label + '」开头的歌，点过或收藏后会出现在这里'
       return
     }
     dom.searchStatus.textContent = '「' + label + '」开头 ' + app.indexList.filter(matchCharFilter).length + ' 首，点右侧「点歌」'
@@ -1505,7 +1869,10 @@
     row.appendChild(el('span', 'row__cover' + (index % 3 === 1 ? ' row__cover--alt' : ''), SOURCE_LABEL[musicInfo.source] || '♪'))
 
     var meta = el('div', 'row__meta')
-    meta.appendChild(el('p', 'row__name', musicInfo.name || '未知歌曲'))
+    var nameEl = el('p', 'row__name')
+    nameEl.appendChild(el('span', '', musicInfo.name || '未知歌曲'))
+    appendStemTag(nameEl, musicInfo)
+    meta.appendChild(nameEl)
     meta.appendChild(el('p', 'row__sub', [musicInfo.singer, musicInfo.interval].filter(Boolean).join(' · ') || '未知歌手'))
     row.appendChild(meta)
 
@@ -1549,7 +1916,9 @@
     app.hotLoading = true
     dom.hotStatus.classList.remove('is-error')
     dom.hotStatus.textContent = '正在整理各平台热歌…'
-    api('/hot').then(function (list) {
+    api('/hot').then(function (res) {
+      var list = Array.isArray(res) ? res : (res && res.list) || []
+      mergeStemReady(res && !Array.isArray(res) ? res.stems : null)
       app.hotList = list || []
       app.hotLoaded = true
       if (app.hotList.length) {
@@ -1602,7 +1971,9 @@
     dom.searchIntro.hidden = true
     app.searchList = []
     dom.results.innerHTML = ''
-    api('/search', { method: 'POST', body: { keyword: keyword } }).then(function (list) {
+    api('/search', { method: 'POST', body: { keyword: keyword } }).then(function (res) {
+      var list = Array.isArray(res) ? res : (res && res.list) || []
+      mergeStemReady(res && !Array.isArray(res) ? res.stems : null)
       app.searchList = list || []
       if (app.searchList.length) {
         renderResults()
@@ -1685,7 +2056,13 @@
     dom.leaveBtn.addEventListener('click', function () {
       localStorage.removeItem(TOKEN_KEY)
       app.token = ''
+      app.autoJoin = false
+      if (app.joinRetryTimer) {
+        clearTimeout(app.joinRetryTimer)
+        app.joinRetryTimer = null
+      }
       closeWs()
+      setConnectionState('')
       // 主动退出：保留记住的昵称，直接点「进入」即可（不影响固定网址）
       showJoin('')
     })
@@ -1963,7 +2340,41 @@
     window.addEventListener('mouseup', settleSliderDrag)
 
     document.addEventListener('visibilitychange', function () {
-      if (!document.hidden && app.token) refreshSession()
+      if (document.hidden || !app.token) return
+      refreshSession()
+      if (!app.wsConnected && !app.ws) scheduleReconnect(0)
+    })
+
+    window.addEventListener('offline', function () {
+      app.online = false
+      app.wsConnected = false
+      closeWs()
+      if (app.token) {
+        setConnectionState('offline')
+        scheduleReconnect(4000)
+      } else if (app.autoJoin) {
+        setConnectionState('offline')
+      }
+    })
+
+    window.addEventListener('online', function () {
+      app.online = true
+      if (app.retryTimer) {
+        clearTimeout(app.retryTimer)
+        app.retryTimer = null
+      }
+      if (app.token) {
+        if (app.wsConnected) {
+          setConnectionState('online')
+          return
+        }
+        setConnectionState('reconnecting')
+        loadSession().catch(function (err) {
+          if (err && err.code === 'network') scheduleReconnect(1500)
+        })
+      } else if (app.autoJoin) {
+        ensureJoined().catch(function () {})
+      }
     })
   }
 
@@ -1988,9 +2399,18 @@
     var savedToken = localStorage.getItem(TOKEN_KEY)
     if (savedToken) {
       app.token = savedToken
+      // 先用本地缓存的最后一次会话渲染界面，断网/主机不可达时也能看到当前状态并提示重连
+      var cachedSnapshot = loadCachedSnapshot()
+      if (cachedSnapshot) {
+        app.snapshot = cachedSnapshot
+        showMain()
+        render()
+        setConnectionState(navigator.onLine === false ? 'offline' : 'reconnecting')
+      }
       loadSession().catch(handleSessionLoadError)
     } else {
       // 固定网址（如 http://192.168.x.x:23333/ktv/）直接进入：没有 token 也自动加入
+      app.autoJoin = true
       ensureJoined().catch(function () {})
     }
   }

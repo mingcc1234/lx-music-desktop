@@ -16,6 +16,9 @@
     ticket: '',
     snapshot: null,
     ws: null,
+    wsConnected: false,
+    online: typeof navigator === 'undefined' ? true : navigator.onLine !== false,
+    connectionState: '',
     retry: 0,
     retryTimer: null,
     rejoinPromise: null,
@@ -43,6 +46,12 @@
     lastPitchAt: 0,
     // 当前主机是否正在录音
     recording: false,
+    // 当前歌曲伴奏分轨处理进度
+    stem: null,
+    // 当前歌曲与已点队列各歌曲的伴奏分轨进度（按 musicId 索引）
+    stems: {},
+    // 已有伴奏缓存的歌曲（按 musicId 索引）
+    stemReady: {},
     scoreTimer: null,
     currentQueueId: null,
     // 模式 B：本屏浏览器 <audio> 发声
@@ -51,8 +60,8 @@
     audioQueueId: null,
     audioPendingSeek: 0,
     audioBlocked: false,
+    autoplayProbed: false,
     audioSeekGuardAt: 0,
-    soundHintShown: false,
     // 浏览器输出设备选择（Chromium 支持 setSinkId 时可用）
     audioSinkId: '',
     soundDevicesSupported: false,
@@ -82,9 +91,13 @@
     dom.nowState = $('now-state')
     dom.nowTitle = $('now-title')
     dom.nowMeta = $('now-meta')
+    dom.nowTags = $('now-tags')
     dom.nowProgress = $('now-progress')
     dom.nowCur = $('now-cur')
     dom.nowDur = $('now-dur')
+    dom.nowStem = $('now-stem')
+    dom.nowStemText = $('now-stem-text')
+    dom.nowStemProgress = $('now-stem-progress')
     dom.lyricsWrap = $('lyrics-wrap')
     dom.lyrics = $('lyrics')
     dom.lyricsEmpty = $('lyrics-empty')
@@ -98,6 +111,7 @@
     dom.countdown = $('countdown')
     dom.countdownNum = $('countdown-num')
     dom.toast = $('toast')
+    dom.netBanner = $('net-banner')
     dom.spectrum = $('spectrum')
     dom.recIndicator = $('rec-indicator')
     dom.pitch = $('pitch')
@@ -105,7 +119,8 @@
     dom.scorecard = $('scorecard')
     dom.scorecardNum = $('scorecard-num')
     dom.scorecardSub = $('scorecard-sub')
-    dom.soundToggle = $('sound-toggle')
+    dom.soundGate = $('sound-gate')
+    dom.soundGateBtn = $('sound-gate-btn')
     dom.soundDevice = $('sound-device')
   }
 
@@ -123,12 +138,18 @@
     options = options || {}
     var headers = { 'Content-Type': 'application/json' }
     if (app.token) headers.Authorization = 'Bearer ' + app.token
-    return fetch('/ktv/api' + path, {
+    var request = fetch('/ktv/api' + path, {
       method: options.method || 'GET',
       headers: headers,
       body: options.body ? JSON.stringify(options.body) : undefined,
       cache: 'no-store',
-    }).then(function (res) {
+    }).catch(function () {
+      var netError = new Error('网络已断开，正在重连…')
+      netError.code = 'network'
+      markConnectionLost()
+      throw netError
+    })
+    return request.then(function (res) {
       return res.json().catch(function () {
         return { ok: false, message: '服务器返回异常' }
       }).then(function (data) {
@@ -147,6 +168,87 @@
         return data.data === undefined ? data : data.data
       })
     })
+  }
+
+  var netBannerTimer = null
+  function updateNetBanner(state, text) {
+    app.connectionState = state
+    if (!dom.netBanner) return
+    if (!state) {
+      dom.netBanner.hidden = true
+      dom.netBanner.textContent = ''
+      dom.netBanner.className = 'net-banner'
+      return
+    }
+    dom.netBanner.hidden = false
+    dom.netBanner.textContent = text || ''
+    dom.netBanner.className = 'net-banner net-banner--' + state
+  }
+
+  function setConnectionState(state) {
+    if (netBannerTimer) {
+      clearTimeout(netBannerTimer)
+      netBannerTimer = null
+    }
+    if (state === 'online') {
+      updateNetBanner('online', '已重新连接')
+      netBannerTimer = setTimeout(function () {
+        netBannerTimer = null
+        if (app.wsConnected && app.online) updateNetBanner('', '')
+      }, 2200)
+      return
+    }
+    if (state === 'offline') {
+      updateNetBanner('offline', '网络已断开，恢复后会自动重连')
+      return
+    }
+    if (state === 'reconnecting') {
+      updateNetBanner('reconnecting', '已断开与电脑的连接，正在重连…')
+      return
+    }
+    updateNetBanner('', '')
+  }
+
+  function markConnectionLost() {
+    if (navigator.onLine === false) {
+      app.online = false
+      setConnectionState('offline')
+    } else if (!app.wsConnected) {
+      setConnectionState('reconnecting')
+    }
+  }
+
+  function handleOffline() {
+    app.online = false
+    app.wsConnected = false
+    closeWs()
+    if (app.token) {
+      setConnectionState('offline')
+      scheduleReconnect(4000)
+    } else {
+      setConnectionState('offline')
+    }
+  }
+
+  function handleOnline() {
+    app.online = true
+    if (app.retryTimer) {
+      clearTimeout(app.retryTimer)
+      app.retryTimer = null
+    }
+    if (app.token) {
+      if (app.wsConnected) {
+        setConnectionState('online')
+        return
+      }
+      setConnectionState('reconnecting')
+      loadSession().catch(function (err) {
+        if (err && err.code === 'network') scheduleReconnect(1500)
+        else scheduleReconnect(0)
+      })
+    } else {
+      joinScreen().catch(function () {})
+    }
   }
 
   function formatTime(time) {
@@ -204,7 +306,21 @@
       if (app.rejoinPromise === task) app.rejoinPromise = null
     }).catch(function (err) {
       if (app.rejoinPromise === task) app.rejoinPromise = null
+      if (err && err.code === 'network') {
+        app.online = navigator.onLine !== false
+        setConnectionState(app.online ? 'reconnecting' : 'offline')
+        if (!app.snapshot) setLyricsEmpty('连不上电脑，正在自动重试…')
+        setTimeout(function () {
+          joinScreen().catch(function () {})
+        }, 3000)
+        throw err
+      }
       setLyricsEmpty(err.message || '大屏连接失败，稍后自动重试')
+      // 门禁票据无效时自动重试没有意义，提示用户用手机扫码重新获取新地址
+      if (err && err.code === 'ticket_invalid') {
+        toast(err.message || '请扫描电脑上 K歌页面最新的二维码')
+        throw err
+      }
       // 限流时退避更久，避免频繁重试反而加剧限流
       setTimeout(function () {
         joinScreen().catch(function () {})
@@ -226,10 +342,41 @@
     return api('/session').then(function (session) {
       app.snapshot = session
       renderAll()
-    }).catch(function () {})
+    }).catch(function (err) {
+      if (err && err.code === 'network') markConnectionLost()
+    })
+  }
+
+  function scheduleReconnect(delay) {
+    if (app.retryTimer || !app.token) return
+    app.retryTimer = setTimeout(function () {
+      app.retryTimer = null
+      if (!app.token) return
+      if (navigator.onLine === false) {
+        app.online = false
+        setConnectionState('offline')
+        scheduleReconnect(4000)
+        return
+      }
+      app.online = true
+      setConnectionState('reconnecting')
+      loadSession().catch(function (err) {
+        if (err && err.code === 'network') {
+          app.retry = Math.min(app.retry + 1, 4)
+          scheduleReconnect(Math.min(MAX_RETRY_DELAY, 1500 * Math.pow(2, Math.min(app.retry, 3))))
+          return
+        }
+        if (err && err.code === 'token_invalid') {
+          joinScreen().catch(function () {})
+          return
+        }
+        scheduleReconnect(2000)
+      })
+    }, delay || 1500)
   }
 
   function closeWs() {
+    app.wsConnected = false
     if (app.retryTimer) {
       clearTimeout(app.retryTimer)
       app.retryTimer = null
@@ -248,8 +395,14 @@
     var ws = new WebSocket(protocol + '://' + location.host + '/ktv/ws?k=' + encodeURIComponent(app.token))
     app.ws = ws
     ws.onopen = function () {
+      app.wsConnected = true
       app.retry = 0
-      refreshSession()
+      app.online = true
+      setConnectionState('online')
+      refreshSession().then(function () {
+        syncAudio()
+      })
+      loadInvite()
     }
     ws.onmessage = function (event) {
       var message
@@ -262,14 +415,13 @@
     }
     ws.onclose = function () {
       app.ws = null
+      app.wsConnected = false
       if (!app.token) return
+      app.online = navigator.onLine !== false
       app.retry += 1
+      setConnectionState(app.online ? 'reconnecting' : 'offline')
       var delay = Math.min(MAX_RETRY_DELAY, 1000 * Math.pow(2, app.retry - 1))
-      app.retryTimer = setTimeout(function () {
-        loadSession().catch(function () {
-          connectWs()
-        })
-      }, delay)
+      scheduleReconnect(delay)
     }
   }
 
@@ -286,8 +438,22 @@
         applyState(message.data)
         renderNow()
         break
+      case 'nowPlaying':
+        app.snapshot.nowPlaying = message.data || null
+        renderNow()
+        renderQueue()
+        break
+      case 'vocal':
+        app.snapshot.vocalMode = (message.data && message.data.mode) || 'original'
+        if (message.data && typeof message.data.guideLevel === 'number') app.snapshot.guideLevel = message.data.guideLevel
+        renderNow()
+        break
+      case 'pitch':
+        app.snapshot.pitch = Math.round(Number(message.data && message.data.semitones) || 0)
+        renderNow()
+        break
       case 'playback':
-        // 模式 B：发声方/实际出声端/播放地址变化（大屏切本屏出声、手机接管、切歌）
+        // 模式 B：发声方/播放地址变化（电脑端切换发声渠道、切歌）
         app.snapshot.playbackOwner = message.data && message.data.owner
         app.snapshot.browserClientId = (message.data && message.data.clientId) || ''
         app.snapshot.playUrl = message.data && message.data.playUrl
@@ -323,6 +489,17 @@
         app.recording = !!(message.data && message.data.recording)
         renderRecordingIndicator()
         break
+      case 'stem':
+        if (message.data && message.data.stems) {
+          app.stems = message.data.stems || {}
+          app.stem = message.data.stem || null
+          mergeStemReady(message.data.stemReady)
+        } else {
+          app.stem = message.data || null
+        }
+        renderStemProgress()
+        renderQueue()
+        break
       case 'score':
         if (message.data) showScore(message.data)
         else hideScore()
@@ -332,6 +509,48 @@
 
   function renderRecordingIndicator() {
     if (dom.recIndicator) dom.recIndicator.hidden = !app.recording
+  }
+
+  function mergeStemReady(map) {
+    if (!map || typeof map !== 'object') return
+    for (var key in map) {
+      if (Object.prototype.hasOwnProperty.call(map, key) && map[key]) app.stemReady[key] = true
+    }
+  }
+
+  function formatStemView(stem) {
+    if (!stem) return null
+    var status = stem.status
+    if (status === 'ready' || status === 'idle') return null
+    var raw = Number(stem.progress)
+    var percent = isFinite(raw) ? Math.max(0, Math.min(100, Math.round(raw * 100))) : 0
+    var text = ''
+    if (status === 'caching') text = '正在缓存原曲 ' + percent + '%'
+    else if (status === 'downloading-model') text = '伴奏模型下载中 ' + percent + '%'
+    else if (status === 'decoding') text = '正在解码音频，准备分轨…'
+    else if (status === 'processing') text = '伴奏分轨处理中 ' + percent + '%'
+    else if (status === 'preparing') text = '伴奏分轨准备中…'
+    else if (status === 'error') text = '伴奏分轨失败：' + (stem.message || '请稍后重试')
+    else return null
+    return { text: text, percent: percent, error: status === 'error' }
+  }
+
+  function getStemView(stem) {
+    if (!stem) return null
+    var nowPlaying = app.snapshot && app.snapshot.nowPlaying
+    var musicId = nowPlaying && nowPlaying.musicInfo && nowPlaying.musicInfo.id
+    if (musicId && stem.musicId && musicId !== stem.musicId) return null
+    return formatStemView(stem)
+  }
+
+  function renderStemProgress() {
+    if (!dom.nowStem) return
+    var view = getStemView(app.stem)
+    dom.nowStem.hidden = !view
+    if (!view) return
+    dom.nowStem.classList.toggle('is-error', !!view.error)
+    dom.nowStemText.textContent = view.text
+    dom.nowStemProgress.style.width = (view.error ? 100 : view.percent) + '%'
   }
 
   // 字号档位通过 data-font 驱动 CSS，偏移在渲染时叠加到当前进度
@@ -358,15 +577,15 @@
     if (snapshot.lyric) app.lyric = snapshot.lyric
     dom.hostName.textContent = snapshot.hostName || '家庭K歌'
     app.recording = !!snapshot.recording
+    app.stem = snapshot.stem || null
+    app.stems = snapshot.stems || {}
+    mergeStemReady(snapshot.stemReady)
     renderRecordingIndicator()
+    renderStemProgress()
     applyLyricSettings()
     renderNow()
     renderQueue()
     syncLyricForCurrent()
-    if (!app.soundHintShown && getPlaybackOwner() !== 'browser' && snapshot.nowPlaying && dom.soundToggle) {
-      app.soundHintShown = true
-      toast('想用这台设备出声？点右上角「本屏出声」')
-    }
   }
 
   /* ---------- 模式 B：本屏浏览器 <audio> 发声 ---------- */
@@ -402,18 +621,60 @@
   }
 
   function renderSoundButton() {
-    if (!dom.soundToggle) return
-    var owner = getPlaybackOwner()
-    var active = isActiveBrowserPlayer()
-    var text = '本屏出声'
-    if (active) {
-      if (owner === 'both') text = app.audioBlocked ? '点此恢复本屏出声' : '本屏出声中 · 切回仅电脑'
-      else text = '本屏出声中 · 切回电脑'
-    }
-    dom.soundToggle.hidden = false
-    dom.soundToggle.classList.toggle('is-on', active)
-    dom.soundToggle.textContent = text
     updateSoundDeviceSelect()
+  }
+
+  // 浏览器限制自动播放时，大屏弹框提示点击；无论当前有没有在播放都需要先解锁
+  var SILENT_WAV_URL = 'data:audio/wav;base64,UklGRkQDAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YSADAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=='
+
+  function showSoundGate() {
+    if (dom.soundGate) dom.soundGate.hidden = false
+  }
+
+  function hideSoundGate() {
+    if (dom.soundGate) dom.soundGate.hidden = true
+  }
+
+  function unlockScreenAudio() {
+    hideSoundGate()
+    app.audioBlocked = false
+    // 在用户手势内立即尝试播放；即使当前没有在播放，这次点击也会解除浏览器自动播放限制
+    if (app.token && app.snapshot && isActiveBrowserPlayer()) syncAudio()
+  }
+
+  // play() 被随后到来的 pause() 打断（切换发声渠道等状态快速变化时常见）不算自动播放被限制
+  function isPlayAbortError(err) {
+    return !!err && (err.name === 'AbortError' || err.name === 'NotSupportedError')
+  }
+
+  function probeAutoplay() {
+    try {
+      var probe = new Audio(SILENT_WAV_URL)
+      var promise = probe.play()
+      if (!promise || !promise.catch) return
+      promise.then(function () {
+        try { probe.pause() } catch (e) {}
+      }).catch(function (err) {
+        try { probe.pause() } catch (e) {}
+        if (isPlayAbortError(err)) return
+        // 探测期间可能已切换回桌面端发声，仅在本屏发声时才提示
+        if (!isActiveBrowserPlayer() || !app.autoplayProbed) return
+        app.audioBlocked = true
+        showSoundGate()
+      })
+    } catch (e) {
+      if (isPlayAbortError(e)) return
+      if (!isActiveBrowserPlayer()) return
+      app.audioBlocked = true
+      showSoundGate()
+    }
+  }
+
+  // 仅当本屏是当前发声端时才检测自动播放限制；桌面端发声时无需提示
+  function maybeProbeAutoplay() {
+    if (app.autoplayProbed) return
+    app.autoplayProbed = true
+    probeAutoplay()
   }
 
   /* ---------- 浏览器输出设备选择（setSinkId） ---------- */
@@ -533,6 +794,12 @@
     audio.addEventListener('play', function () {
       app.audioBlocked = false
     })
+    audio.addEventListener('playing', function () {
+      app.audioBlocked = false
+      hideSoundGate()
+      // 开声后立即上报一次，让电脑端尽快把声音交接给大屏
+      reportProgress()
+    })
     audio.addEventListener('pause', function () {
       if (!audio.ended) reportProgress()
     })
@@ -555,8 +822,13 @@
     if (!isActiveBrowserPlayer()) {
       if (app.audio && !app.audio.paused) app.audio.pause()
       app.audioQueueId = null
+      if (app.audioBlocked) {
+        app.audioBlocked = false
+        hideSoundGate()
+      }
       return
     }
+    maybeProbeAutoplay()
     var snapshot = app.snapshot || {}
     var playUrl = snapshot.playUrl || ''
     var nowPlaying = snapshot.nowPlaying
@@ -580,11 +852,12 @@
       if (audio.paused) {
         var promise = audio.play()
         if (promise && promise.catch) {
-          promise.catch(function () {
-            if (!app.audioBlocked) {
-              app.audioBlocked = true
-              toast('浏览器拦截了自动播放，请点右上角「本屏出声」')
-            }
+          promise.catch(function (err) {
+            // 被后续 pause() 打断（切渠道/状态瞬时变化）不是自动播放被限制，忽略即可
+            if (isPlayAbortError(err)) return
+            if (!isActiveBrowserPlayer()) return
+            app.audioBlocked = true
+            showSoundGate()
           })
         }
       }
@@ -611,7 +884,14 @@
         return
       }
       var promise = audio.play()
-      if (promise && promise.catch) promise.catch(function () {})
+      if (promise && promise.catch) {
+        promise.catch(function (err) {
+          if (isPlayAbortError(err)) return
+          if (!isActiveBrowserPlayer()) return
+          app.audioBlocked = true
+          showSoundGate()
+        })
+      }
     } else if (data.action === 'pause') {
       audio.pause()
     } else if (data.action === 'seek') {
@@ -627,92 +907,16 @@
       app.sync.progress = 0
       app.sync.at = Date.now()
       var replayPromise = audio.play()
-      if (replayPromise && replayPromise.catch) replayPromise.catch(function () {})
+      if (replayPromise && replayPromise.catch) {
+        replayPromise.catch(function (err) {
+          if (isPlayAbortError(err)) return
+          if (!isActiveBrowserPlayer()) return
+          app.audioBlocked = true
+          showSoundGate()
+        })
+      }
       reportProgress()
     }
-  }
-
-  function toggleLocalSound() {
-    if (!app.token || !app.snapshot) return
-    var owner = getPlaybackOwner()
-    // 同时发声：本屏还没真正出声（多因自动播放被拦截）时，点击只负责恢复播放
-    if (owner === 'both' && (app.audioBlocked || !app.audio || app.audio.paused)) {
-      var resumeAudio = ensureAudio()
-      applyAudioVolume(resumeAudio, getState())
-      app.audioBlocked = false
-      if (!resumeAudio.src) syncAudio()
-      var resumePromise = resumeAudio.play()
-      if (resumePromise && resumePromise.catch) {
-        resumePromise.catch(function () { app.audioBlocked = true })
-      }
-      renderSoundButton()
-      toast('本屏已开始出声')
-      return
-    }
-    // 同时发声且已在出声：点击切回仅电脑
-    if (owner === 'both') {
-      app.snapshot.playbackOwner = 'desktop'
-      app.snapshot.browserClientId = ''
-      app.snapshot.playUrl = ''
-      syncAudio()
-      api('/playback', { method: 'POST', body: { owner: 'desktop' } }).then(function () {
-        toast('已切回仅电脑出声')
-      }).catch(function (err) {
-        toast(err.message || '切换失败')
-        refreshSession().catch(function () {})
-      })
-      return
-    }
-    if (isActiveBrowserPlayer()) {
-      // 切回电脑发声
-      app.snapshot.playbackOwner = 'desktop'
-      app.snapshot.browserClientId = ''
-      app.snapshot.playUrl = ''
-      syncAudio()
-      api('/playback', { method: 'POST', body: { owner: 'desktop' } }).then(function () {
-        toast('已切回电脑出声')
-      }).catch(function (err) {
-        toast(err.message || '切换失败')
-        refreshSession().catch(function () {})
-      })
-      return
-    }
-    var snapshot = app.snapshot
-    var nowPlaying = snapshot.nowPlaying
-    if (!nowPlaying || !nowPlaying.queueId) {
-      toast('还没有正在演唱的歌曲')
-      return
-    }
-    // 切到本屏出声：在用户手势内先启动音频，避开浏览器自动播放限制
-    var audio = ensureAudio()
-    var state = getState()
-    applyAudioVolume(audio, state)
-    var queueId = nowPlaying.queueId
-    app.audioQueueId = queueId
-    app.audioPendingSeek = Number(state.progress) > 1 ? Number(state.progress) : 0
-    audio.src = '/ktv/audio/' + encodeURIComponent(queueId) + '?k=' + encodeURIComponent(app.token)
-    audio.load()
-    snapshot.playbackOwner = 'browser'
-    snapshot.browserClientId = app.clientId
-    snapshot.playUrl = '/ktv/audio/' + encodeURIComponent(queueId)
-    var promise = audio.play()
-    if (promise && promise.catch) promise.catch(function () {
-      app.audioBlocked = true
-    })
-    syncAudio()
-    renderNow()
-    api('/playback', { method: 'POST', body: { owner: 'browser', clientId: app.clientId } }).then(function () {
-      app.soundHintShown = true
-      toast('本屏出声已开启，电脑已停止发声')
-    }).catch(function (err) {
-      if (app.audio) app.audio.pause()
-      app.audioQueueId = null
-      snapshot.playbackOwner = 'desktop'
-      snapshot.browserClientId = ''
-      snapshot.playUrl = ''
-      syncAudio()
-      toast(err.message || '切换失败')
-    })
   }
 
   function getNowPlaying() {
@@ -751,6 +955,23 @@
     dom.nowMeta.textContent = [singer, requester].filter(Boolean).join(' · ') || (media ? '正在演唱' : '手机扫码，点一首歌热热场子')
     setCover(dom.nowCover, media)
 
+    // 当前声态/升降调标签：让客厅一眼看到正在用伴唱还是导唱
+    if (dom.nowTags) {
+      var tags = []
+      var snapshot = app.snapshot || {}
+      var vocalMode = snapshot.vocalMode || 'original'
+      var guideLevel = typeof snapshot.guideLevel === 'number' ? snapshot.guideLevel : 0.3
+      if (vocalMode === 'cut') tags.push('伴奏')
+      else if (vocalMode === 'guide') tags.push('导唱 ' + Math.round(guideLevel * 100) + '%')
+      var semitones = Math.round(Number(snapshot.pitch) || 0)
+      if (semitones !== 0) tags.push((semitones > 0 ? '升调 +' : '降调 ') + semitones)
+      dom.nowTags.innerHTML = ''
+      tags.forEach(function (text) {
+        dom.nowTags.appendChild(el('span', 'now__tag', text))
+      })
+      dom.nowTags.hidden = !tags.length
+    }
+
     // 换歌时收掉上一首的分数卡与音准条
     var queueId = getCurrentQueueId()
     if (queueId !== app.currentQueueId) {
@@ -759,6 +980,7 @@
       app.pitch = null
     }
 
+    renderStemProgress()
     syncLyricForCurrent()
   }
 
@@ -782,10 +1004,24 @@
       var row = el('li', 'queue__item')
       row.appendChild(el('span', 'queue__rank', String(index + 1)))
       var text = el('div', 'queue__text')
-      text.appendChild(el('p', 'queue__name', musicInfo.name || '未知歌曲'))
+      var nameRow = el('p', 'queue__name')
+      nameRow.appendChild(el('span', '', musicInfo.name || '未知歌曲'))
+      if (musicInfo.id && app.stemReady[musicInfo.id]) nameRow.appendChild(el('em', 'queue__stem-ready', '有伴奏'))
+      text.appendChild(nameRow)
       var subParts = [musicInfo.singer || '未知歌手', (item.requestedBy || '家人') + ' 点的']
       if (item.unavailable) subParts.push('暂不可播')
       text.appendChild(el('p', 'queue__sub', subParts.join(' · ')))
+      var stemView = formatStemView(app.stems && app.stems[musicInfo.id])
+      if (stemView) {
+        var stemRow = el('div', 'queue__stem' + (stemView.error ? ' is-error' : ''))
+        stemRow.appendChild(el('span', 'queue__stem-text', stemView.text))
+        var stemBar = el('span', 'queue__stem-bar')
+        var stemFill = el('i')
+        stemFill.style.width = (stemView.error ? 100 : stemView.percent) + '%'
+        stemBar.appendChild(stemFill)
+        stemRow.appendChild(stemBar)
+        text.appendChild(stemRow)
+      }
       row.appendChild(text)
       dom.queueList.appendChild(row)
     })
@@ -1072,7 +1308,7 @@
   }
 
   function bindEvents() {
-    if (dom.soundToggle) dom.soundToggle.addEventListener('click', toggleLocalSound)
+    if (dom.soundGate) dom.soundGate.addEventListener('click', unlockScreenAudio)
     if (dom.soundDevice) {
       dom.soundDevice.addEventListener('change', function () {
         app.audioSinkId = dom.soundDevice.value || ''
@@ -1089,6 +1325,10 @@
     // G4：只用遥控器/键盘即可完成 播放暂停/切歌/重唱/切伴奏（歌词微调挪到 [] 与 ,.）
     window.addEventListener('keydown', function (event) {
       if (event.repeat || event.metaKey || event.ctrlKey || event.altKey) return
+      var tag = event.target && event.target.tagName
+      if (tag === 'SELECT' || tag === 'INPUT' || tag === 'TEXTAREA') return
+      // 开声引导弹层显示时，键盘操作交给弹层，避免误触发播放控制
+      if (dom.soundGate && !dom.soundGate.hidden) return
       var font = Number(app.lyric && app.lyric.font) || 0
       var offset = Number(app.lyric && app.lyric.offset) || 0
       var key = event.key
@@ -1158,6 +1398,13 @@
       app.audioSinkId = localStorage.getItem(SINK_KEY) || ''
     } catch (e) {}
     bindEvents()
+    window.addEventListener('offline', handleOffline)
+    window.addEventListener('online', handleOnline)
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden || !app.token) return
+      refreshSession()
+      if (!app.wsConnected && !app.ws) scheduleReconnect(0)
+    })
     refreshSoundDevices()
     if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
       navigator.mediaDevices.addEventListener('devicechange', refreshSoundDevices)
@@ -1173,7 +1420,14 @@
     var savedToken = localStorage.getItem(TOKEN_KEY)
     if (savedToken) {
       app.token = savedToken
-      loadSession().catch(function () {
+      loadSession().catch(function (err) {
+        if (err && err.code === 'network') {
+          // 断网/主机不可达：保留登录票据与当前画面，等待自动重连
+          app.online = navigator.onLine !== false
+          setConnectionState(app.online ? 'reconnecting' : 'offline')
+          scheduleReconnect(2000)
+          return
+        }
         // 静默重新进入，不提示用户刷新
         joinScreen().catch(function () {})
       })

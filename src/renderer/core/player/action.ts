@@ -1,5 +1,5 @@
-import { isEmpty, setPause, setPlay, setResource, setStop } from '@renderer/plugins/player'
-import { isPlay, playedList, playInfo, playMusicInfo, tempPlayList, musicInfo as _musicInfo } from '@renderer/store/player/state'
+import { bindKtvStemTracks, isKtvStemPlaybackActive, isEmpty, setPause, setPlay, setResource, setStop } from '@renderer/plugins/player'
+import { isPlay, playedList, playInfo, playMusicInfo, statusText, tempPlayList, musicInfo as _musicInfo } from '@renderer/store/player/state'
 import {
   getList,
   clearPlayedList,
@@ -14,15 +14,65 @@ import {
 } from '@renderer/store/player/action'
 import { appSetting } from '@renderer/store/setting'
 import { getMusicUrl, getPicPath, getLyricInfo } from '../music/index'
+import { getPreparedStems, getCachedAudioUrl } from '../ktv/stems'
+import { ktv } from '@renderer/store/ktv'
 import { filterList } from './utils'
 import { requestMsg } from '@renderer/utils/message'
 import { getRandom } from '@renderer/utils/index'
 import { addListMusics, removeListMusics } from '@renderer/store/list/action'
 import { loveList } from '@renderer/store/list/state'
 import { addDislikeInfo } from '@renderer/core/dislikeList'
+import { sendKtvAction, sendPlayerStatus } from '@renderer/utils/ipc'
 // import { checkMusicFileAvailable } from '@renderer/utils/music'
 
 let gettingUrlId = ''
+let ktvNoticeTimer: NodeJS.Timeout | null = null
+const showKtvNotice = (text: string) => {
+  if (!text) return
+  setAllStatus(text)
+  if (ktvNoticeTimer) clearTimeout(ktvNoticeTimer)
+  ktvNoticeTimer = setTimeout(() => {
+    ktvNoticeTimer = null
+    if (statusText.value == text) setAllStatus('')
+  }, 3000)
+}
+// KTV 是否正在进行（有正在演唱或待唱歌曲）：此时软件内点歌不再抢占播放器
+const isKtvEngaged = () => {
+  if (!appSetting['ktv.enable']) return false
+  const session = ktv.session
+  return !!session && (!!session.nowPlaying || session.queue.length > 0)
+}
+const sendKtvControl = (action: string, value?: unknown) => {
+  void sendKtvAction<any, LX.Ktv.ControlAction>('control', { action, value }).then((result) => {
+    if (result && result.ok === false && result.message) showKtvNotice(result.message)
+  }).catch((err: any) => {
+    showKtvNotice(err?.message || 'K歌操作失败')
+  })
+}
+const queueKtvSong = (musicInfo: LX.Music.MusicInfo | LX.Download.ListItem | null | undefined, top = false) => {
+  if (!musicInfo) return
+  const info = ('progress' in musicInfo ? musicInfo.metadata.musicInfo : musicInfo) as LX.Music.MusicInfo
+  if (!info?.id) return
+  const plainInfo: LX.Music.MusicInfo = JSON.parse(JSON.stringify(info))
+  void sendKtvAction<any, { musicInfo: LX.Music.MusicInfo, requestedBy?: string }>('queueAdd', {
+    musicInfo: plainInfo,
+    requestedBy: '电脑端',
+  }).then(async(result) => {
+    if (!result) return
+    if (result.ok === false) {
+      showKtvNotice(result.message || '点歌失败')
+      return
+    }
+    if (top && result.queueId) {
+      await sendKtvAction<any, { queueId: string }>('queueTop', { queueId: result.queueId })
+      showKtvNotice(result.duplicated ? '已在队列中，已置顶' : '已点歌并置顶')
+      return
+    }
+    showKtvNotice(result.duplicated ? (result.message || '这首歌已经在队列里了') : `已加入K歌队列：${info.name}`)
+  }).catch((err: any) => {
+    showKtvNotice(err?.message || '点歌失败')
+  })
+}
 const createGettingUrlId = (musicInfo: LX.Music.MusicInfo | LX.Download.ListItem) => {
   const tInfo = 'progress' in musicInfo ? musicInfo.metadata.musicInfo.meta.toggleMusicInfo : musicInfo.meta.toggleMusicInfo
   return `${musicInfo.id}_${tInfo?.id ?? ''}`
@@ -90,6 +140,15 @@ const getMusicPlayUrl = async(musicInfo: LX.Music.MusicInfo | LX.Download.ListIt
   setAllStatus(window.i18n.t('player__getting_url'))
   if (appSetting['player.autoSkipOnError']) addLoadTimeout()
 
+  // K歌本地已缓存的原曲音频优先直接播放，断网也能用
+  if (!isRefresh && !('progress' in musicInfo)) {
+    const cachedUrl = await getCachedAudioUrl(musicInfo)
+    if (cachedUrl) {
+      if (window.lx.isPlayedStop || diffCurrentMusicInfo(musicInfo)) return null
+      return cachedUrl
+    }
+  }
+
   // const type = getPlayType(appSetting['player.highQuality'], musicInfo)
   let toggleMusicInfo = ('progress' in musicInfo ? musicInfo.metadata.musicInfo : musicInfo).meta.toggleMusicInfo
 
@@ -130,9 +189,35 @@ export const setMusicUrl = (musicInfo: LX.Music.MusicInfo | LX.Download.ListItem
   if (!diffCurrentMusicInfo(musicInfo)) return
   if (cancelDelayRetry) cancelDelayRetry()
   gettingUrlId = createGettingUrlId(musicInfo)
+  // K歌伴唱/导唱且分轨已就绪：直接播放伴奏轨 + 人声轨，无需再取在线地址；原唱态仍用原曲
+  const getStemsForPlayback = (info: LX.Music.MusicInfo | LX.Download.ListItem) => {
+    if ('progress' in info) return null
+    // 仅主机当前播放的确实是 KTV 当前歌曲时才使用分轨，避免普通播放误用已缓存伴奏轨
+    if (!ktv.hostPlaying || ktv.session?.nowPlaying?.musicInfo.id != info.id) return null
+    const mode = ktv.session?.vocalMode ?? 'original'
+    if (mode == 'original') return null
+    return getPreparedStems(info)
+  }
+  const preparedStems = getStemsForPlayback(musicInfo)
+  if (preparedStems) {
+    bindKtvStemTracks(preparedStems.urls)
+    setResource(preparedStems.urls.instrumental)
+    gettingUrlId = ''
+    clearLoadTimeout()
+    return
+  }
   void getMusicPlayUrl(musicInfo, isRefresh).then((url) => {
     if (!url) return
-    setResource(url)
+    const stems = getStemsForPlayback(musicInfo)
+    if (stems) {
+      if (!isKtvStemPlaybackActive(stems.urls)) {
+        bindKtvStemTracks(stems.urls)
+        setResource(stems.urls.instrumental)
+      }
+    } else {
+      bindKtvStemTracks(null)
+      setResource(url)
+    }
   }).catch((err: any) => {
     console.log(err)
     setAllStatus(err.message)
@@ -185,8 +270,10 @@ const handleRestorePlay = async(restorePlayInfo: LX.Player.SavedPlayInfo) => {
 
 
 // 处理音乐播放
-const handlePlay = () => {
+const handlePlay = (isKtv = false) => {
   window.lx.isPlayedStop &&= false
+  ktv.hostPlaying = isKtv
+  sendPlayerStatus({ isKtv })
 
   resetRandomNextMusicInfo()
   if (window.lx.restorePlayInfo) {
@@ -238,11 +325,16 @@ const handlePlay = () => {
  * @param id 歌曲id
  */
 export const playListById = (listId: string, id: string) => {
+  const musicInfo = getList(listId).find(m => m.id == id)
+  if (!musicInfo) return
+  // K歌进行中：软件内点歌统一加入 KTV 队列，不直接抢占当前演唱
+  if (isKtvEngaged()) {
+    queueKtvSong(musicInfo)
+    return
+  }
   const prevListId = playInfo.playerListId
   setPlayListId(listId)
   // pause()
-  const musicInfo = getList(listId).find(m => m.id == id)
-  if (!musicInfo) return
   setPlayMusicInfo(listId, musicInfo)
   if (appSetting['player.isAutoCleanPlayedList'] || prevListId != listId) clearPlayedList()
   clearTempPlayeList()
@@ -255,10 +347,16 @@ export const playListById = (listId: string, id: string) => {
  * @param index 播放的歌曲位置
  */
 export const playList = (listId: string, index: number) => {
+  const musicInfo = getList(listId)[index]
+  // K歌进行中：软件内点歌统一加入 KTV 队列，不直接抢占当前演唱
+  if (isKtvEngaged()) {
+    queueKtvSong(musicInfo)
+    return
+  }
   const prevListId = playInfo.playerListId
   setPlayListId(listId)
   // pause()
-  setPlayMusicInfo(listId, getList(listId)[index])
+  setPlayMusicInfo(listId, musicInfo)
   if (appSetting['player.isAutoCleanPlayedList'] || prevListId != listId) clearPlayedList()
   clearTempPlayeList()
   handlePlay()
@@ -273,8 +371,9 @@ export const playKtvMusic = (musicInfo: LX.Music.MusicInfo) => {
   clearPlayedList()
   clearTempPlayeList()
   setPlayListId(null)
+  ktv.hostPlaying = true
   setPlayMusicInfo(null, musicInfo, true)
-  handlePlay()
+  handlePlay(true)
 }
 
 const handleToggleStop = () => {
@@ -389,6 +488,11 @@ const handlePlayNext = (playMusicInfo: LX.Player.PlayMusicInfo) => {
  */
 export const playNext = async(isAutoToggle = false): Promise<void> => {
   console.log('skip next', isAutoToggle)
+  if (isKtvEngaged()) {
+    // KTV 进行中：手动切歌映射到 KTV 下一首；自动切歌不落到普通列表
+    if (!isAutoToggle) sendKtvControl('next')
+    return
+  }
   if (tempPlayList.length) { // 如果稍后播放列表存在歌曲则直接播放改列表的歌曲
     const playMusicInfo = tempPlayList[0]
     removeTempPlayList(0)
@@ -502,6 +606,11 @@ export const playNext = async(isAutoToggle = false): Promise<void> => {
  * 上一曲
  */
 export const playPrev = async(isAutoToggle = false): Promise<void> => {
+  if (isKtvEngaged()) {
+    // KTV 进行中：上一首映射为 KTV 重唱
+    if (!isAutoToggle) sendKtvControl('replay')
+    return
+  }
   if (playMusicInfo.musicInfo == null) {
     handleToggleStop()
     return
@@ -614,6 +723,10 @@ export const pause = () => {
  * 停止播放
  */
 export const stop = () => {
+  if (ktv.hostPlaying) {
+    ktv.hostPlaying = false
+    sendPlayerStatus({ isKtv: false })
+  }
   setStop()
   setTimeout(() => {
     window.app_event.stop()
@@ -624,6 +737,11 @@ export const stop = () => {
  * 播放、暂停播放切换
  */
 export const togglePlay = () => {
+  if (isKtvEngaged()) {
+    const playing = ktv.session?.state.status == 'playing'
+    sendKtvControl(playing ? 'pause' : 'play')
+    return
+  }
   window.lx.isPlayedStop &&= false
   if (isPlay.value) {
     pause()

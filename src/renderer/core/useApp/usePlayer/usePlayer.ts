@@ -26,6 +26,7 @@ import {
 } from '@renderer/store/player/action'
 
 import { appSetting } from '@renderer/store/setting'
+import { ktv } from '@renderer/store/ktv'
 
 import useLyric from './useLyric'
 import useVolume from './useVolume'
@@ -86,6 +87,9 @@ export default () => {
     }
   }
   const handleEnded = () => {
+    // K歌歌曲播完由 K歌会话负责切下一首，不能走普通播放列表的自动切歌/停止逻辑
+    const ktvMusicInfo = ktv.session?.nowPlaying?.musicInfo
+    if (ktv.hostPlaying && ktvMusicInfo?.id && ktvMusicInfo.id == playMusicInfo.musicInfo?.id) return
     // setTimeout(() => {
     setAllStatus(t('player__end'))
     if (window.lx.isPlayedStop) {

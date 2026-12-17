@@ -158,6 +158,8 @@ const defaultSetting: LX.AppSetting = {
   'ktv.countdown': true,
   'ktv.micDeviceId': '',
   'ktv.scoring': false,
+  'ktv.playbackOwner': 'desktop',
+  'ktv.cacheMaxSize': 5,
 
   // 'theme.id': 'blue_plus',
   'theme.id': 'green',

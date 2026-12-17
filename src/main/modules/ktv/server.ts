@@ -11,11 +11,13 @@ import { KTV_RENDERER_EVENT_NAME } from '@common/ipcNames'
 import { sendEvent } from '@main/modules/winMain'
 import * as auth from './auth'
 import * as session from './session'
-import { request } from './bridge'
+import { request, resetBridge } from './bridge'
 import { diagnose } from './diagnose'
 import { clearLyricCache, getLyric } from './lyric'
 import * as songs from './songs'
 import * as recordings from './recordings'
+import * as stems from './stems'
+import { resolveStemFile } from './stems'
 
 const API_PREFIX = '/ktv'
 const MAX_BODY_SIZE = 512 * 1024
@@ -187,31 +189,122 @@ const broadcast = (message: unknown) => {
   }
 }
 
+// 高频遥测只发给大屏客户端（电视大屏 token 昵称为「电视大屏」），避免手机端白白消耗流量
+const broadcastToScreens = (message: unknown) => {
+  if (!wss) return
+  const data = JSON.stringify(message)
+  for (const client of wss.clients) {
+    if ((client as any).isScreen && client.readyState == WebSocket.OPEN) client.send(data)
+  }
+}
+
 // 桌面端以约 10Hz 下发的频谱，仅广播给大屏（不写入快照，避免高频同步）
 export const sendSpectrum = (data: number[]) => {
-  if (!wss) return
-  broadcast({ type: 'spectrum', data })
+  broadcastToScreens({ type: 'spectrum', data })
 }
 
 // 桌面端以约 10Hz 下发的麦克风基频（大屏实时音高条用），仅广播给大屏。
 // 注意与升降调消息 type:'pitch'（semitones）区分，故名为 pitchLive。
 export const sendPitch = (freq: number, rms: number) => {
-  if (!wss) return
-  broadcast({ type: 'pitchLive', data: { freq, rms } })
+  broadcastToScreens({ type: 'pitchLive', data: { freq, rms } })
+}
+
+// 录音保存完成通知：手机端正在看录音页时自动刷新列表
+export const notifyRecordingsChanged = () => {
+  broadcast({ type: 'recordings', data: { at: Date.now() } })
+}
+
+// 各字段上次广播内容：只在变化时推送，避免进度心跳导致手机/大屏反复重建列表
+let broadcastCache = {
+  nowPlaying: '',
+  queue: '',
+  history: '',
+  lyric: '',
+  vocal: '',
+  pitch: null as number | null,
+  mic: '',
+  reverb: '',
+  playback: '',
+  recording: null as boolean | null,
+  stem: '',
+  score: null as LX.Ktv.ScoreResult | null,
+}
+const resetBroadcastCache = () => {
+  broadcastCache = {
+    nowPlaying: '',
+    queue: '',
+    history: '',
+    lyric: '',
+    vocal: '',
+    pitch: null,
+    mic: '',
+    reverb: '',
+    playback: '',
+    recording: null,
+    stem: '',
+    score: null,
+  }
 }
 
 const handleSessionUpdate = (snapshot: LX.Ktv.SessionSnapshot) => {
+  const nowPlayingJson = JSON.stringify(snapshot.nowPlaying)
+  if (nowPlayingJson != broadcastCache.nowPlaying) {
+    broadcastCache.nowPlaying = nowPlayingJson
+    broadcast({ type: 'nowPlaying', data: snapshot.nowPlaying })
+  }
   broadcast({ type: 'state', data: snapshot.state })
-  broadcast({ type: 'queue', data: snapshot.queue })
-  broadcast({ type: 'history', data: snapshot.history })
-  broadcast({ type: 'lyric', data: snapshot.lyric })
-  broadcast({ type: 'vocal', data: { mode: snapshot.vocalMode, guideLevel: snapshot.guideLevel } })
-  broadcast({ type: 'pitch', data: { semitones: snapshot.pitch } })
-  broadcast({ type: 'mic', data: { volume: snapshot.micVolume, muted: snapshot.micMuted, musicVolume: snapshot.musicVolume } })
-  broadcast({ type: 'reverb', data: { preset: snapshot.reverb } })
-  broadcast({ type: 'playback', data: { owner: snapshot.playbackOwner, clientId: snapshot.browserClientId, playUrl: snapshot.playUrl } })
-  broadcast({ type: 'recording', data: { recording: snapshot.recording } })
-  broadcast({ type: 'score', data: snapshot.lastScore })
+
+  const queueJson = JSON.stringify(snapshot.queue)
+  if (queueJson != broadcastCache.queue) {
+    broadcastCache.queue = queueJson
+    broadcast({ type: 'queue', data: snapshot.queue })
+  }
+  const historyJson = JSON.stringify(snapshot.history)
+  if (historyJson != broadcastCache.history) {
+    broadcastCache.history = historyJson
+    broadcast({ type: 'history', data: snapshot.history })
+  }
+  const lyricJson = JSON.stringify(snapshot.lyric)
+  if (lyricJson != broadcastCache.lyric) {
+    broadcastCache.lyric = lyricJson
+    broadcast({ type: 'lyric', data: snapshot.lyric })
+  }
+  const vocalKey = `${snapshot.vocalMode}|${snapshot.guideLevel}`
+  if (vocalKey != broadcastCache.vocal) {
+    broadcastCache.vocal = vocalKey
+    broadcast({ type: 'vocal', data: { mode: snapshot.vocalMode, guideLevel: snapshot.guideLevel } })
+  }
+  if (snapshot.pitch !== broadcastCache.pitch) {
+    broadcastCache.pitch = snapshot.pitch
+    broadcast({ type: 'pitch', data: { semitones: snapshot.pitch } })
+  }
+  const micKey = `${snapshot.micVolume}|${snapshot.micMuted}|${snapshot.musicVolume}`
+  if (micKey != broadcastCache.mic) {
+    broadcastCache.mic = micKey
+    broadcast({ type: 'mic', data: { volume: snapshot.micVolume, muted: snapshot.micMuted, musicVolume: snapshot.musicVolume } })
+  }
+  if (snapshot.reverb != broadcastCache.reverb) {
+    broadcastCache.reverb = snapshot.reverb
+    broadcast({ type: 'reverb', data: { preset: snapshot.reverb } })
+  }
+  const playbackKey = `${snapshot.playbackOwner}|${snapshot.browserClientId}|${snapshot.playUrl}`
+  if (playbackKey != broadcastCache.playback) {
+    broadcastCache.playback = playbackKey
+    broadcast({ type: 'playback', data: { owner: snapshot.playbackOwner, clientId: snapshot.browserClientId, playUrl: snapshot.playUrl } })
+  }
+  if (snapshot.recording !== broadcastCache.recording) {
+    broadcastCache.recording = snapshot.recording
+    broadcast({ type: 'recording', data: { recording: snapshot.recording } })
+  }
+  const stemJson = JSON.stringify({ stem: snapshot.stem, stems: snapshot.stems, stemReady: snapshot.stemReady })
+  if (stemJson != broadcastCache.stem) {
+    broadcastCache.stem = stemJson
+    broadcast({ type: 'stem', data: { stem: snapshot.stem, stems: snapshot.stems, stemReady: snapshot.stemReady } })
+  }
+  if (snapshot.lastScore !== broadcastCache.score) {
+    broadcastCache.score = snapshot.lastScore
+    broadcast({ type: 'score', data: snapshot.lastScore })
+  }
   sendEvent(KTV_RENDERER_EVENT_NAME.status, snapshot)
 }
 
@@ -322,7 +415,25 @@ const routeApi = async(req: http.IncomingMessage, res: http.ServerResponse, url:
     return
   }
 
-  // 首字母 + 字数点歌：浏览「家人搜过/点过的歌」内存索引
+  // 收藏同步：手机端把收藏列表同步到主机，收藏歌曲同时进入本地缓存索引
+  if (apiPath == '/api/favorites' && method == 'GET') {
+    sendJson(res, 200, { ok: true, data: songs.getFavorites() })
+    return
+  }
+  if (apiPath == '/api/favorites' && method == 'POST') {
+    let body: any
+    try {
+      body = await readBody(req)
+    } catch (err: any) {
+      sendJson(res, 400, { ok: false, message: err.message })
+      return
+    }
+    const result = songs.setFavorites(body?.list)
+    sendJson(res, result.ok ? 200 : 400, { ok: result.ok, message: result.ok ? 'ok' : '收藏列表无效', data: result })
+    return
+  }
+
+  // 首字母 + 字数点歌：浏览「点过 / 收藏的歌」本地缓存索引
   if (apiPath == '/api/songs' && method == 'GET') {
     const initial = (url.searchParams.get('initial') ?? '').trim()
     const chars = Number(url.searchParams.get('chars'))
@@ -330,7 +441,15 @@ const routeApi = async(req: http.IncomingMessage, res: http.ServerResponse, url:
       initial: initial && initial.toUpperCase() != 'ALL' ? initial : '',
       charCount: Number.isFinite(chars) && chars > 0 ? chars : 0,
     })
-    sendJson(res, 200, { ok: true, data })
+    // 仅统计计数时不必逐首检测伴奏缓存
+    const includeStems = url.searchParams.get('counts') != '1'
+    sendJson(res, 200, {
+      ok: true,
+      data: {
+        ...data,
+        stems: includeStems ? stems.checkCachedStems(data.items.map(item => item.musicInfo)) : {},
+      },
+    })
     return
   }
 
@@ -341,9 +460,11 @@ const routeApi = async(req: http.IncomingMessage, res: http.ServerResponse, url:
         const list = await request<LX.Music.MusicInfo[]>('hot', {}, 30000)
         // eslint-disable-next-line require-atomic-updates
         hotCache = { at: Date.now(), list: list ?? [] }
-        songs.addSongs(hotCache.list)
       }
-      sendJson(res, 200, { ok: true, data: hotCache.list })
+      sendJson(res, 200, {
+        ok: true,
+        data: { list: hotCache.list, stems: stems.checkCachedStems(hotCache.list) },
+      })
     } catch (err: any) {
       sendJson(res, 503, { ok: false, message: err?.message ?? '热门榜获取失败' })
     }
@@ -385,8 +506,10 @@ const routeApi = async(req: http.IncomingMessage, res: http.ServerResponse, url:
         return null
       })
     if (!list) return
-    songs.addSongs(list)
-    sendJson(res, 200, { ok: true, data: list })
+    sendJson(res, 200, {
+      ok: true,
+      data: { list, stems: stems.checkCachedStems(list) },
+    })
     return
   }
 
@@ -622,6 +745,7 @@ const serveRecording = (req: http.IncomingMessage, res: http.ServerResponse, id:
       'Content-Range': `bytes ${start}-${end}/${stat.size}`,
       'Accept-Ranges': 'bytes',
       'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
     })
     if (req.method == 'HEAD') {
       res.end()
@@ -635,6 +759,99 @@ const serveRecording = (req: http.IncomingMessage, res: http.ServerResponse, id:
     'Content-Length': stat.size,
     'Accept-Ranges': 'bytes',
     'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  })
+  if (req.method == 'HEAD') {
+    res.end()
+    return
+  }
+  fs.createReadStream(found.file).pipe(res)
+}
+
+// 本地分轨文件流（伴奏 / 人声轨，支持 Range）
+const serveStem = (req: http.IncomingMessage, res: http.ServerResponse, found: { file: string, size: number }) => {
+  const stat = { size: found.size }
+  const type = 'audio/wav'
+  const baseHeaders: Record<string, string> = {
+    'Content-Type': type,
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'no-store',
+    'Access-Control-Allow-Origin': '*',
+    'Cross-Origin-Resource-Policy': 'cross-origin',
+    'X-Content-Type-Options': 'nosniff',
+  }
+  const range = req.headers.range
+  if (typeof range == 'string') {
+    const match = /bytes=(\d*)-(\d*)/.exec(range)
+    let start = match ? Number(match[1] || 0) : 0
+    let end = match?.[2] ? Number(match[2]) : stat.size - 1
+    if (Number.isNaN(start) || start < 0) start = 0
+    if (Number.isNaN(end) || end >= stat.size) end = stat.size - 1
+    if (start > end) {
+      res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` })
+      res.end()
+      return
+    }
+    res.writeHead(206, {
+      ...baseHeaders,
+      'Content-Length': end - start + 1,
+      'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+    })
+    if (req.method == 'HEAD') {
+      res.end()
+      return
+    }
+    fs.createReadStream(found.file, { start, end }).pipe(res)
+    return
+  }
+  res.writeHead(200, {
+    ...baseHeaders,
+    'Content-Length': stat.size,
+  })
+  if (req.method == 'HEAD') {
+    res.end()
+    return
+  }
+  fs.createReadStream(found.file).pipe(res)
+}
+
+// 本地已缓存原曲音频文件流（支持 Range）
+const serveCachedAudio = (req: http.IncomingMessage, res: http.ServerResponse, found: { file: string, size: number, type: string }) => {
+  const baseHeaders: Record<string, string> = {
+    'Content-Type': found.type || 'audio/mpeg',
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'no-store',
+    'Access-Control-Allow-Origin': '*',
+    'Cross-Origin-Resource-Policy': 'cross-origin',
+    'X-Content-Type-Options': 'nosniff',
+  }
+  const range = req.headers.range
+  if (typeof range == 'string') {
+    const match = /bytes=(\d*)-(\d*)/.exec(range)
+    let start = match ? Number(match[1] || 0) : 0
+    let end = match?.[2] ? Number(match[2]) : found.size - 1
+    if (Number.isNaN(start) || start < 0) start = 0
+    if (Number.isNaN(end) || end >= found.size) end = found.size - 1
+    if (start > end) {
+      res.writeHead(416, { 'Content-Range': `bytes */${found.size}` })
+      res.end()
+      return
+    }
+    res.writeHead(206, {
+      ...baseHeaders,
+      'Content-Length': end - start + 1,
+      'Content-Range': `bytes ${start}-${end}/${found.size}`,
+    })
+    if (req.method == 'HEAD') {
+      res.end()
+      return
+    }
+    fs.createReadStream(found.file, { start, end }).pipe(res)
+    return
+  }
+  res.writeHead(200, {
+    ...baseHeaders,
+    'Content-Length': found.size,
   })
   if (req.method == 'HEAD') {
     res.end()
@@ -702,9 +919,56 @@ const handleRequest = (req: http.IncomingMessage, res: http.ServerResponse) => {
       sendText(res, 404, 'Not Found')
       return
     }
+    // 优先使用本地缓存的原曲音频，避免重复走在线源
+    const cachedAudio = stems.resolveAudioFileByMusicInfo(item.musicInfo)
+    if (cachedAudio) {
+      serveCachedAudio(req, res, cachedAudio)
+      return
+    }
     void proxyMusicStream(req, res, item.musicInfo).catch(() => {
       if (!res.headersSent) sendText(res, 500, 'Server Error')
     })
+    return
+  }
+
+  // 已缓存原曲音频回放（桌面端分轨/播放、浏览器发声共用）
+  if (subPath.startsWith('/cache-audio/') && (req.method == 'GET' || req.method == 'HEAD')) {
+    if (!isLocalRequest(req)) {
+      const token = getToken(req, url)
+      if (!auth.verifyToken(token)) {
+        sendText(res, 401, 'Unauthorized')
+        return
+      }
+    }
+    const key = subPath.slice('/cache-audio/'.length)
+    const found = stems.resolveAudioFile(key)
+    if (!found) {
+      sendText(res, 404, 'Not Found')
+      return
+    }
+    serveCachedAudio(req, res, found)
+    return
+  }
+
+  // 分轨伴奏/人声轨回放（桌面播放器本机访问，也支持带 token 的浏览器访问）
+  if (subPath.startsWith('/stem/') && (req.method == 'GET' || req.method == 'HEAD')) {
+    if (!isLocalRequest(req)) {
+      const token = getToken(req, url)
+      if (!auth.verifyToken(token)) {
+        sendText(res, 401, 'Unauthorized')
+        return
+      }
+    }
+    const rest = subPath.slice('/stem/'.length)
+    const slashIndex = rest.indexOf('/')
+    const key = slashIndex > 0 ? rest.slice(0, slashIndex) : ''
+    const fileName = slashIndex > 0 ? rest.slice(slashIndex + 1) : ''
+    const found = resolveStemFile(key, fileName)
+    if (!found) {
+      sendText(res, 404, 'Not Found')
+      return
+    }
+    serveStem(req, res, found)
     return
   }
 
@@ -735,6 +999,7 @@ const handleUpgrade = (req: http.IncomingMessage, socket: Duplex, head: Buffer) 
     return
   }
   wss?.handleUpgrade(req, socket, head, (client) => {
+    ;(client as any).isScreen = auth.getNickname(token) == '电视大屏'
     wss?.emit('connection', client, req)
   })
 }
@@ -830,9 +1095,14 @@ export const stopServer = async(): Promise<LX.Ktv.Status> => {
     return { ...status }
   }
   await handleStopServer()
+  session.flushPersist()
+  songs.flush()
+  stems.reset()
   session.resetSession()
+  resetBridge()
   auth.resetAuth()
   clearLyricCache()
+  resetBroadcastCache()
   status = {
     ...status,
     status: false,
@@ -849,17 +1119,21 @@ export const stopServer = async(): Promise<LX.Ktv.Status> => {
 export const startServer = async(port: string, bindLan: boolean): Promise<LX.Ktv.Status> => {
   const portNum = Number(port)
   if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    // 端口输入非法时保留正在运行的服务，只返回提示，避免误停当前服务
     return {
       ...getStatus(),
-      status: false,
       message: '端口号无效，请输入 1-65535 之间的数字',
     }
   }
   if (status.status) await handleStopServer()
+  resetBridge()
+  stems.reset()
 
-  session.resetSession()
+  // 恢复上次保存的已点队列、历史与 KTV 配置项，下次启动保持一致
+  session.restoreSession()
   auth.initAuth()
   clearLyricCache()
+  resetBroadcastCache()
   session.setHandlers({
     update: handleSessionUpdate,
     notice: handleNotice,
@@ -869,6 +1143,7 @@ export const startServer = async(port: string, bindLan: boolean): Promise<LX.Ktv
   currentBindLan = bindLan
 
   await handleStartServer(portNum, bindLan ? '0.0.0.0' : '127.0.0.1').then(() => {
+    stems.setServerPort(currentPort)
     status = {
       status: true,
       message: '',
@@ -889,6 +1164,8 @@ export const startServer = async(port: string, bindLan: boolean): Promise<LX.Ktv
       message: err?.code == 'EADDRINUSE' ? `端口 ${currentPort} 已被占用，请换一个端口` : (err?.message ?? '服务启动失败'),
       address: [],
       url: '',
+      fixedUrl: '',
+      screenUrl: '',
       qr: '',
     }
   })

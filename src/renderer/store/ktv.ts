@@ -6,6 +6,10 @@ export const ktv = reactive<{
   diagnose: LX.Ktv.DiagnoseResult | null
   diagnosing: boolean
   notice: string
+  // 主机播放器当前播放的是否为 KTV 会话中的歌曲（由 playKtvMusic/普通播放切换维护）
+  hostPlaying: boolean
+  // 已缓存的歌（搜过/点过的歌本地缓存索引，跨启动保留）
+  cachedSongs: LX.Music.MusicInfo[]
 }>({
   status: {
     status: false,
@@ -24,4 +28,6 @@ export const ktv = reactive<{
   diagnose: null,
   diagnosing: false,
   notice: '',
+  hostPlaying: false,
+  cachedSongs: [],
 })

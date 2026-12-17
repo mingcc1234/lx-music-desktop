@@ -48,7 +48,10 @@
         <div :class="$style.card">
           <p :class="$style.cardTitle">正在演唱</p>
           <template v-if="nowPlaying">
-            <p :class="$style.songName">{{ nowPlaying.musicInfo.name }}</p>
+            <p :class="$style.songName">
+              {{ nowPlaying.musicInfo.name }}
+              <span v-if="hasStem(nowPlaying.musicInfo)" :class="$style.stemReady">有伴奏</span>
+            </p>
             <p :class="$style.singer">{{ nowPlaying.musicInfo.singer }}</p>
             <p :class="$style.by">点歌：{{ nowPlaying.requestedBy }}</p>
             <p v-if="nextSong" :class="$style.next">下一首：{{ nextSong.musicInfo.name }}<template v-if="nextSong.musicInfo.singer"> · {{ nextSong.musicInfo.singer }}</template></p>
@@ -61,30 +64,103 @@
               <base-btn min @click="control('pause')">暂停</base-btn>
               <base-btn min @click="control('replay')">重唱</base-btn>
               <base-btn min @click="control('next')">切歌</base-btn>
-              <base-btn min outline @click="cycleVocalMode">{{ vocalModeText }}</base-btn>
+              <base-btn min outline :title="'切换演唱声态（快捷键 V）'" @click="cycleVocalMode">{{ vocalModeText }}</base-btn>
             </div>
+            <p v-if="stemTip" :class="$style.tip">{{ stemTip }}</p>
             <p v-if="ktv.session?.lastScore" :class="$style.score">上一首娱乐评分：{{ ktv.session.lastScore.score }} 分（非专业评判）</p>
+            <p :class="$style.shortcutTip">快捷键：空格 播放/暂停 · ← 重唱 · → 切歌 · V 切换声态</p>
           </template>
-          <p v-else :class="$style.tip">队列空闲，用手机点一首歌吧</p>
+          <p v-else :class="$style.tip">队列空闲，用手机或下方搜索点一首歌吧</p>
+        </div>
+
+        <div :class="$style.card">
+          <div :class="$style.cardHead">
+            <p :class="$style.cardTitle">软件点歌</p>
+            <base-btn min outline :disabled="hotLoading" @click="loadHotSongs">{{ hotLoading ? '加载中…' : '热门歌曲' }}</base-btn>
+          </div>
+          <div :class="$style.searchRow">
+            <base-input v-model="searchKeyword" :class="$style.searchInput" placeholder="输入歌名或歌手，回车搜索" @submit="handleSearch" />
+            <base-btn min :disabled="searching" @click="handleSearch">{{ searching ? '搜索中…' : '搜索' }}</base-btn>
+          </div>
+          <p v-if="songTip" :class="$style.copyTip">{{ songTip }}</p>
+          <ul v-if="songResults.length" :class="[$style.queue, $style.songList]">
+            <li v-for="item in songResults" :key="item.id" :class="$style.queueItem">
+              <span :class="$style.queueName">
+                {{ item.name }}
+                <span :class="$style.queueSinger"> - {{ item.singer }}</span>
+              </span>
+              <span v-if="hasStem(item)" :class="$style.stemReady">有伴奏</span>
+              <span :class="$style.queueActions">
+                <base-btn min outline @click="addSong(item)">点歌</base-btn>
+                <base-btn min outline @click="addSong(item, true)">置顶</base-btn>
+              </span>
+            </li>
+          </ul>
+        </div>
+
+        <div :class="$style.card">
+          <div :class="$style.cardHead">
+            <p :class="$style.cardTitle">缓存（歌曲 {{ cacheInfo.songCount }} 首）</p>
+            <div :class="$style.cacheActions">
+              <base-btn min outline @click="refreshCachedSongs">刷新</base-btn>
+              <base-btn min outline @click="openCacheFolder">打开缓存文件夹</base-btn>
+              <base-btn min outline @click="clearCache">清空缓存</base-btn>
+            </div>
+          </div>
+          <div :class="$style.cacheStats">
+            <span>已缓存音频 {{ cacheInfo.audioCount }} 首</span>
+            <span>已有伴奏 {{ cacheInfo.stemCount }} 首</span>
+            <span>占用 {{ formatBytes(cacheInfo.usedBytes) }} / 上限 {{ formatBytes(cacheInfo.maxBytes) }}</span>
+          </div>
+          <div v-if="cachedSongs.length" :class="$style.stemPanel">
+            <p :class="$style.stemPanelText">
+              <template v-if="idleActive">空闲自动处理中：已就绪 {{ cachedDone }}/{{ cachedSongs.length }} · 《{{ idleSongName }}》{{ idleStageText }}</template>
+              <template v-else-if="cachedPending > 0">已就绪 {{ cachedDone }}/{{ cachedSongs.length }} 首，空闲时会自动缓存原曲并分轨剩余 {{ cachedPending }} 首</template>
+              <template v-else>已缓存 {{ cachedSongs.length }} 首全部完成原曲缓存与伴奏分轨</template>
+            </p>
+            <div :class="$style.stemBar"><div :class="$style.stemFill" :style="{ width: overallPercent }" /></div>
+          </div>
+          <div :class="$style.cacheRow">
+            <span :class="$style.deviceLabel">缓存上限（GB）</span>
+            <base-input :model-value="cacheMaxInput" type="number" :class="$style.cacheInput" placeholder="0.5-100" @update:model-value="handleCacheMaxInput" />
+          </div>
+          <p v-if="cacheInfo.dir" :class="$style.cachePath" :title="cacheInfo.dir">{{ cacheInfo.dir }}</p>
+          <p :class="$style.tip">只有点过的歌和收藏的歌才会缓存到这里（搜索和热门结果不会自动缓存），下次启动仍保留；空闲时自动为这些歌曲缓存原曲并生成伴奏分轨，原曲与伴奏都按「歌名 - 歌手」存放在同一缓存文件夹中。默认上限 5 GB，可调 0.5~100 GB，超出上限时自动淘汰最早生成的缓存；清空缓存会同时清空歌曲缓存、原曲音频和伴奏缓存（收藏保留）</p>
+          <p v-if="cacheTip" :class="$style.copyTip">{{ cacheTip }}</p>
+          <p v-if="!cachedSongs.length" :class="$style.tip">还没有缓存的歌曲</p>
+          <ul v-else :class="[$style.queue, $style.cachedList]">
+            <li v-for="item in cachedSongs" :key="item.id" :class="$style.queueItem">
+              <span :class="$style.queueName">
+                {{ item.name }}
+                <span :class="$style.queueSinger"> - {{ item.singer }}</span>
+              </span>
+              <span v-if="hasAudio(item)" :class="$style.audioReady">已缓存</span>
+              <span v-if="hasStem(item)" :class="$style.stemReady">有伴奏</span>
+              <span v-else-if="queueStem(item.id).text" :class="[$style.queueStem, { [$style.queueStemError]: queueStem(item.id).error }]">{{ queueStem(item.id).text }}</span>
+              <span :class="$style.queueActions">
+                <base-btn min outline @click="addSong(item)">点歌</base-btn>
+              </span>
+            </li>
+          </ul>
         </div>
 
         <div :class="$style.card">
           <div :class="$style.cardHead">
             <p :class="$style.cardTitle">发声渠道</p>
-            <span :class="$style.channelState">{{ playbackOwner === 'browser' ? '浏览器播放' : playbackOwner === 'both' ? '电脑 + 浏览器同时播放' : '电脑播放' }}</span>
+            <span :class="$style.channelState">{{ playbackOwner === 'browser' ? '仅大屏浏览器播放' : playbackOwner === 'both' ? '电脑 + 大屏同时播放' : '电脑播放' }}</span>
           </div>
           <div :class="$style.channelActions">
             <base-btn min :outline="playbackOwner !== 'desktop'" @click="setPlaybackOwner('desktop')">仅电脑</base-btn>
-            <base-btn min :outline="playbackOwner !== 'both'" @click="setPlaybackOwner('both')">同时发声</base-btn>
-            <base-btn min :outline="playbackOwner !== 'browser'" @click="setPlaybackOwner('browser')">仅浏览器</base-btn>
+            <base-btn min :outline="playbackOwner !== 'both'" @click="setPlaybackOwner('both')">电脑 + 大屏</base-btn>
+            <base-btn min :outline="playbackOwner !== 'browser'" @click="setPlaybackOwner('browser')">仅大屏浏览器</base-btn>
           </div>
           <div v-if="playbackOwner !== 'browser'" :class="$style.deviceRow">
             <span :class="$style.deviceLabel">电脑输出设备</span>
             <base-selection v-model="mediaDeviceId" :class="$style.deviceSelect" :list="mediaDevices" item-key="deviceId" item-name="label" @change="handleMediaDeviceChange" />
           </div>
-          <p v-if="playbackOwner === 'browser'" :class="$style.channelTip">浏览器发声由大屏或手机浏览器页面播放；可在对应页面选择浏览器输出设备。若大屏被拦截自动播放，请在大屏页点右上角「本屏出声」。</p>
-          <p v-else-if="playbackOwner === 'both'" :class="$style.channelTip">电脑与大屏浏览器同时发声：两路各自解码同一首歌，不用传输音频流，延迟最低；大屏页右上角可切回仅电脑或选择本屏输出设备。</p>
-          <p v-else :class="$style.channelTip">电脑发声由本程序通过电脑输出设备播放；浏览器发声由大屏或手机浏览器页面播放。</p>
+          <p v-if="playbackOwner === 'browser'" :class="$style.channelTip">仅电视/大屏浏览器发声，手机不发声。大屏浏览器若限制自动播放，大屏页会弹框提示，点击即可出声；输出设备可在设置或大屏页右上角选择。</p>
+          <p v-else-if="playbackOwner === 'both'" :class="$style.channelTip">电脑与大屏浏览器同时发声，两路各自解码同一首歌，延迟最低；手机不发声。大屏浏览器若限制自动播放，大屏页会弹框提示，点击即可出声。</p>
+          <p v-else :class="$style.channelTip">电脑发声由本程序通过电脑输出设备播放，大屏浏览器与手机不发声。</p>
           <p v-if="channelTip" :class="$style.copyTip">{{ channelTip }}</p>
         </div>
 
@@ -101,6 +177,8 @@
                 {{ item.musicInfo.name }}
                 <span :class="$style.queueSinger"> - {{ item.musicInfo.singer }}</span>
               </span>
+              <span v-if="hasStem(item.musicInfo)" :class="$style.stemReady">有伴奏</span>
+              <span v-else-if="queueStem(item.musicInfo.id).text" :class="[$style.queueStem, { [$style.queueStemError]: queueStem(item.musicInfo.id).error }]">{{ queueStem(item.musicInfo.id).text }}</span>
               <span :class="$style.queueBy">{{ item.requestedBy }}</span>
               <span :class="$style.queueActions">
                 <base-btn v-if="index > 0" min outline @click="moveTop(item)">置顶</base-btn>
@@ -119,6 +197,7 @@
                 {{ item.musicInfo.name }}
                 <span :class="$style.queueSinger"> - {{ item.musicInfo.singer }}</span>
               </span>
+              <span v-if="hasStem(item.musicInfo)" :class="$style.stemReady">有伴奏</span>
               <span :class="$style.queueBy">{{ item.requestedBy }}</span>
               <span :class="$style.queueActions">
                 <base-btn min outline @click="queueAgain(item)">再来一次</base-btn>
@@ -151,14 +230,18 @@
 import { computed, ref, watch, onMounted, onBeforeUnmount } from '@common/utils/vueTools'
 import { appSetting, updateSetting } from '@renderer/store/setting'
 import { ktv } from '@renderer/store/ktv'
+import { ktvStems, ktvIdleStem, prepareKtvStems, checkStemReady, resetKtvStemCacheState } from '@renderer/core/ktv/stems'
+import { searchMusic, getHotSongs, loadCachedSongs } from '@renderer/core/ktv/catalog'
 import { sendKtvAction } from '@renderer/utils/ipc'
 import { useRouter } from '@common/utils/vueRouter'
+import { debounce } from '@common/utils'
 
 export default {
   name: 'Ktv',
   setup() {
     const router = useRouter()
     let refreshTimer = null
+    let copyTipTimer = null
 
     const state = computed(() => ktv.session?.state ?? {
       status: 'stoped',
@@ -172,9 +255,216 @@ export default {
     const queue = computed(() => ktv.session?.queue ?? [])
     const history = computed(() => ktv.session?.history ?? [])
     const nextSong = computed(() => queue.value[0] ?? null)
+    const cachedSongs = computed(() => ktv.cachedSongs)
+    const hasStem = (musicInfo) => !!(musicInfo?.id && ktvStems.readyBySongId[musicInfo.id])
+    const hasAudio = (musicInfo) => !!(musicInfo?.id && ktvStems.audioReadyBySongId[musicInfo.id])
+    const cachedDone = computed(() => cachedSongs.value.filter(item => hasStem(item) && hasAudio(item)).length)
+    const cachedPending = computed(() => cachedSongs.value.length - cachedDone.value)
+    const idleActive = computed(() => ktvIdleStem.active && !!ktvIdleStem.currentId)
+    const idleSongName = computed(() => {
+      if (!ktvIdleStem.currentName) return ''
+      return ktvIdleStem.currentSinger ? `${ktvIdleStem.currentName} - ${ktvIdleStem.currentSinger}` : ktvIdleStem.currentName
+    })
+    const idleStageText = computed(() => {
+      const percent = Math.round(Math.min(1, Math.max(0, ktvIdleStem.percent || 0)) * 100)
+      switch (ktvIdleStem.status) {
+        case 'caching': return ` 正在缓存原曲 ${percent}%`
+        case 'downloading-model': return ` 下载分轨模型 ${percent}%`
+        case 'decoding': return ' 正在解码音频，准备分轨…'
+        case 'processing': return ` 伴奏分轨中 ${percent}%`
+        case 'preparing': return ' 正在准备分轨…'
+        case 'error': return ` 处理失败：${ktvIdleStem.message || '请稍后重试'}`
+        default: return ' 处理中…'
+      }
+    })
+    const overallPercent = computed(() => {
+      const total = cachedSongs.value.length
+      if (!total) return '0%'
+      let done = cachedDone.value
+      if (idleActive.value) {
+        const state = ktvStems.bySongId[ktvIdleStem.currentId]
+        if (state && state.status != 'idle' && state.status != 'ready' && state.status != 'error') {
+          done += Math.min(1, Math.max(0, state.progress || 0))
+        }
+      }
+      return `${Math.min(100, done / total * 100).toFixed(1)}%`
+    })
+    const refreshCachedSongs = async() => {
+      try {
+        const list = await loadCachedSongs()
+        void checkStemReady(list)
+        void refreshCacheInfo()
+      } catch (err) {
+        showSongTip(err?.message || '读取已缓存歌曲失败')
+      }
+    }
+    // 统一缓存：占用统计、上限设置、打开缓存文件夹、清空歌曲与伴奏缓存
+    const cacheInfo = ref({ dir: '', usedBytes: 0, maxBytes: 0, songCount: 0, stemCount: 0, audioCount: 0 })
+    const cacheMaxInput = ref(String(appSetting['ktv.cacheMaxSize'] ?? 5))
+    const cacheTip = ref('')
+    let cacheTipTimer = null
+    const showCacheTip = (text) => {
+      cacheTip.value = text || ''
+      if (cacheTipTimer) clearTimeout(cacheTipTimer)
+      if (!text) return
+      cacheTipTimer = setTimeout(() => {
+        cacheTip.value = ''
+      }, 4000)
+    }
+    const formatBytes = (bytes) => {
+      const num = Number(bytes) || 0
+      if (num >= 1024 ** 3) return `${(num / 1024 ** 3).toFixed(2)} GB`
+      if (num >= 1024 ** 2) return `${(num / 1024 ** 2).toFixed(1)} MB`
+      if (num >= 1024) return `${(num / 1024).toFixed(1)} KB`
+      return `${num} B`
+    }
+    const refreshCacheInfo = async() => {
+      try {
+        const info = await sendKtvAction('cacheInfo')
+        if (info) cacheInfo.value = info
+      } catch {}
+    }
+    const openCacheFolder = async() => {
+      try {
+        const result = await sendKtvAction('cacheOpen')
+        if (result && result.ok === false) showCacheTip(result.message || '打开缓存文件夹失败')
+      } catch (err) {
+        showCacheTip(err?.message || '打开缓存文件夹失败')
+      }
+    }
+    const applyCacheMax = debounce(async(value) => {
+      const num = Number(value)
+      if (!String(value ?? '').trim() || !Number.isFinite(num)) return
+      try {
+        const result = await sendKtvAction('cacheSetMax', { maxGb: num })
+        if (result?.info) cacheInfo.value = result.info
+        if (!result?.ok) {
+          showCacheTip(result?.message || '设置缓存上限失败')
+          return
+        }
+        showCacheTip(result.message || '缓存上限已更新')
+        resetKtvStemCacheState()
+        await refreshCachedSongs()
+      } catch (err) {
+        showCacheTip(err?.message || '设置缓存上限失败')
+      }
+    }, 600)
+    const handleCacheMaxInput = (value) => {
+      cacheMaxInput.value = String(value ?? '')
+      if (!cacheMaxInput.value.trim()) return
+      applyCacheMax(cacheMaxInput.value.trim())
+    }
+    const clearCache = async() => {
+      if (!window.confirm('确定清空所有歌曲缓存和伴奏分轨缓存吗？收藏会保留，当前正在使用的伴奏可能中断，空闲时会重新分轨。')) return
+      try {
+        const result = await sendKtvAction('cacheClear')
+        if (result?.info) cacheInfo.value = result.info
+        showCacheTip(result?.message || '已清空缓存')
+        resetKtvStemCacheState()
+        await refreshCachedSongs()
+      } catch (err) {
+        showCacheTip(err?.message || '清空缓存失败')
+      }
+    }
+    watch(() => appSetting['ktv.cacheMaxSize'], val => {
+      if (val == null) return
+      if (String(val) != cacheMaxInput.value) cacheMaxInput.value = String(val)
+    })
+    watch(() => Object.values(ktvStems.readyBySongId).filter(Boolean).length, () => {
+      void refreshCacheInfo()
+    })
+    watch(() => Object.values(ktvStems.audioReadyBySongId).filter(Boolean).length, () => {
+      void refreshCacheInfo()
+    })
     const copyTip = ref('')
     const fixedCopyTip = ref('')
     const diagnoseTip = ref('')
+    // 桌面端点歌：搜索结果只写入 KTV 队列，不直接操作普通播放器
+    const searchKeyword = ref('')
+    const searching = ref(false)
+    const hotLoading = ref(false)
+    const songResults = ref([])
+    const songTip = ref('')
+    let songTipTimer = null
+    const showSongTip = (text) => {
+      songTip.value = text || ''
+      if (songTipTimer) clearTimeout(songTipTimer)
+      if (!text) return
+      songTipTimer = setTimeout(() => {
+        songTip.value = ''
+      }, 3000)
+    }
+    const handleSearch = async() => {
+      const keyword = String(searchKeyword.value || '').trim()
+      if (!keyword) {
+        showSongTip('请输入歌名或歌手')
+        return
+      }
+      if (searching.value) return
+      searching.value = true
+      try {
+        const list = await searchMusic(keyword)
+        songResults.value = list
+        showSongTip(list.length ? `找到 ${list.length} 首，点击点歌加入队列` : '没有找到相关歌曲')
+      } catch (err) {
+        showSongTip(err?.message || '搜索失败，请稍后重试')
+      } finally {
+        searching.value = false
+      }
+    }
+    const loadHotSongs = async() => {
+      if (hotLoading.value) return
+      hotLoading.value = true
+      try {
+        const list = await getHotSongs()
+        songResults.value = list
+        showSongTip(list.length ? `热门推荐 ${list.length} 首` : '热门榜暂时没有歌曲')
+      } catch (err) {
+        showSongTip(err?.message || '热门歌曲加载失败')
+      } finally {
+        hotLoading.value = false
+      }
+    }
+    const addSong = async(item, top = false) => {
+      try {
+        const result = await sendKtvAction('queueAdd', {
+          musicInfo: JSON.parse(JSON.stringify(item)),
+          requestedBy: '电脑端',
+        })
+        if (!result || result.ok === false) {
+          showSongTip(result?.message || '点歌失败')
+          return
+        }
+        void refreshCachedSongs()
+        if (top && result.queueId) {
+          const topResult = await sendKtvAction('queueTop', { queueId: result.queueId })
+          if (topResult && topResult.ok === false) {
+            showSongTip(topResult.message || '置顶失败')
+            return
+          }
+          showSongTip(result.duplicated ? '已在队列中，已置顶' : `已点歌并置顶：${item.name}`)
+          return
+        }
+        showSongTip(result.duplicated ? (result.message || '这首歌已经在队列里了') : `已加入队列：${item.name}`)
+      } catch (err) {
+        showSongTip(err?.message || '点歌失败')
+      }
+    }
+    watch(songResults, list => {
+      void checkStemReady(list)
+    })
+    watch(() => {
+      const list = []
+      if (ktv.session?.nowPlaying) list.push(ktv.session.nowPlaying.musicInfo)
+      for (const item of ktv.session?.queue ?? []) list.push(item.musicInfo)
+      for (const item of ktv.session?.history ?? []) list.push(item.musicInfo)
+      return list
+    }, list => {
+      void checkStemReady(list)
+    }, { immediate: true })
+    watch(() => ktv.status.status, running => {
+      if (running) void refreshCachedSongs()
+    })
     const progressPercent = computed(() => {
       const duration = state.value.duration
       if (!duration) return '0%'
@@ -192,7 +482,7 @@ export default {
           return
         }
         if (owner === 'browser') {
-          channelTip.value = '已切换为浏览器发声：请确保大屏页已打开，或在手机遥控里选择「本机浏览器发声」'
+          channelTip.value = '已切换为仅大屏浏览器发声：请确保大屏页已打开并点击解锁声音'
         } else if (owner === 'both') {
           channelTip.value = '已切换为电脑 + 大屏同时发声：两路各自播放同一首歌，延迟最低'
         } else {
@@ -245,8 +535,20 @@ export default {
     const openSetting = () => {
       void router.push({ path: '/setting', query: { name: 'SettingKTV' } })
     }
+    const showTip = (text) => {
+      copyTip.value = text || ''
+      if (copyTipTimer) clearTimeout(copyTipTimer)
+      if (!text) return
+      copyTipTimer = setTimeout(() => {
+        copyTip.value = ''
+      }, 3000)
+    }
     const control = (action) => {
-      void sendKtvAction('control', { action })
+      void sendKtvAction('control', { action }).then(result => {
+        if (result && result.ok === false && result.message) showTip(result.message)
+      }).catch(err => {
+        showTip(err?.message || '操作失败')
+      })
     }
     // 演唱声态：原唱 → 伴唱 → 导唱 循环切换（G4 大屏/键盘切伴奏的桌面等价入口）
     const vocalModeText = computed(() => {
@@ -261,7 +563,45 @@ export default {
       const order = ['original', 'cut', 'guide']
       const next = order[(order.indexOf(current) + 1) % order.length]
       void sendKtvAction('control', { action: 'vocalMode', value: next })
+      if (next != 'original') {
+        const musicInfo = nowPlaying.value?.musicInfo
+        if (musicInfo) void prepareKtvStems(musicInfo, true)
+      }
     }
+    const queueStem = (musicId) => {
+      const stem = ktvStems.bySongId[musicId]
+      if (!stem || stem.status == 'idle' || stem.status == 'ready') return { text: '', error: false }
+      const percent = Math.round(Math.min(1, Math.max(0, stem.progress || 0)) * 100)
+      switch (stem.status) {
+        case 'downloading-model':
+          return { text: `伴奏模型下载中 ${percent}%`, error: false }
+        case 'caching':
+          return { text: `正在缓存原曲 ${percent}%`, error: false }
+        case 'processing':
+          return { text: `伴奏分轨处理中 ${percent}%`, error: false }
+        case 'decoding':
+          return { text: '正在解码音频，准备分轨…', error: false }
+        case 'error':
+          return { text: `伴奏分轨失败：${stem.message ?? '请稍后重试'}`, error: true }
+        default:
+          return { text: '伴奏分轨准备中…', error: false }
+      }
+    }
+    const stemTip = computed(() => {
+      const song = nowPlaying.value?.musicInfo
+      const mode = ktv.session?.vocalMode ?? 'original'
+      if (!song || mode == 'original') return ''
+      const stem = ktvStems.bySongId[song.id]
+      if (!stem) return '伴奏分轨准备中…'
+      switch (stem.status) {
+        case 'ready': return ''
+        case 'downloading-model': return `首次使用，正在下载分轨模型 ${Math.round(stem.progress * 100)}%`
+        case 'processing': return `伴奏分轨处理中 ${Math.round(stem.progress * 100)}%`
+        case 'decoding': return '正在解码音频，准备分轨…'
+        case 'error': return `伴奏分轨失败：${stem.message ?? '请稍后重试'}`
+        default: return '伴奏分轨准备中…'
+      }
+    })
     // 本地键盘操作：仅当 K歌页面挂载时生效，不注册全局热键；mod+ 组合键交给全局热键处理
     const handleKeydown = (event) => {
       if (event.metaKey || event.ctrlKey || event.altKey) return
@@ -283,19 +623,23 @@ export default {
       control(action)
     }
     const moveTop = (item) => {
-      void sendKtvAction('queueTop', { queueId: item.queueId })
+      void sendKtvAction('queueTop', { queueId: item.queueId }).then(result => {
+        if (result && result.ok === false) showTip(result.message || '置顶失败')
+      })
     }
     const remove = (item) => {
-      void sendKtvAction('queueRemove', { queueId: item.queueId })
+      void sendKtvAction('queueRemove', { queueId: item.queueId }).then(result => {
+        if (result && result.ok === false) showTip(result.message || '删除失败')
+      })
     }
     const clearQueue = () => {
       void sendKtvAction('queueClear').then(result => {
-        copyTip.value = result?.message ?? ''
+        showTip(result?.message ?? '')
       })
     }
     const queueAgain = (item) => {
       void sendKtvAction('queueAdd', { musicInfo: item.musicInfo, requestedBy: item.requestedBy }).then(result => {
-        copyTip.value = result?.message ?? ''
+        showTip(result?.message ?? '')
       })
     }
     const copyFixedUrl = async() => {
@@ -360,11 +704,16 @@ export default {
     onMounted(() => {
       refreshStatus()
       refreshSession()
+      void refreshCachedSongs()
+      void refreshCacheInfo()
       refreshTimer = setInterval(refreshStatus, 60000)
       window.addEventListener('keydown', handleKeydown)
     })
     onBeforeUnmount(() => {
       if (refreshTimer) clearInterval(refreshTimer)
+      if (copyTipTimer) clearTimeout(copyTipTimer)
+      if (songTipTimer) clearTimeout(songTipTimer)
+      if (cacheTipTimer) clearTimeout(cacheTipTimer)
       window.removeEventListener('keydown', handleKeydown)
       navigator.mediaDevices?.removeEventListener('devicechange', loadMediaDevices)
     })
@@ -377,6 +726,23 @@ export default {
       queue,
       history,
       nextSong,
+      cachedSongs,
+      hasStem,
+      hasAudio,
+      cachedDone,
+      cachedPending,
+      idleActive,
+      idleSongName,
+      idleStageText,
+      overallPercent,
+      refreshCachedSongs,
+      cacheInfo,
+      cacheMaxInput,
+      cacheTip,
+      formatBytes,
+      openCacheFolder,
+      handleCacheMaxInput,
+      clearCache,
       copyTip,
       fixedCopyTip,
       progressPercent,
@@ -397,12 +763,22 @@ export default {
       statusText,
       vocalModeText,
       cycleVocalMode,
+      stemTip,
+      queueStem,
       playbackOwner,
       channelTip,
       setPlaybackOwner,
       mediaDevices,
       mediaDeviceId,
       handleMediaDeviceChange,
+      searchKeyword,
+      searching,
+      hotLoading,
+      songResults,
+      songTip,
+      handleSearch,
+      loadHotSongs,
+      addSong,
     }
   },
 }
@@ -462,8 +838,10 @@ export default {
 }
 .card {
   padding: 12px 14px;
-  border-radius: 10px;
+  border-radius: 12px;
+  border: 1px solid var(--color-primary-light-500-alpha-700);
   background-color: var(--color-primary-light-300-alpha-700);
+  transition: border-color .2s ease;
 }
 .left .card {
   text-align: center;
@@ -484,6 +862,20 @@ export default {
   .cardTitle {
     margin-bottom: 0;
   }
+}
+.searchRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.searchInput {
+  flex: auto;
+  min-width: 0;
+}
+.songList {
+  max-height: 220px;
+  margin-top: 8px;
 }
 .next {
   margin-top: 6px;
@@ -567,9 +959,20 @@ export default {
   margin-top: 10px;
 }
 .score {
+  display: inline-block;
   margin-top: 8px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  background-color: rgba(255, 210, 90, .12);
+  color: var(--color-primary);
   font-size: 12px;
-  opacity: .7;
+  opacity: .9;
+}
+.shortcutTip {
+  margin-top: 8px;
+  font-size: 11px;
+  line-height: 1.5;
+  opacity: .45;
 }
 .queue {
   display: flex;
@@ -585,6 +988,11 @@ export default {
   padding: 6px 8px;
   border-radius: 8px;
   background-color: var(--color-primary-light-400-alpha-700);
+  transition: background-color .15s ease;
+}
+
+.queueItem:hover {
+  background-color: var(--color-primary-light-500-alpha-700);
 }
 .index {
   flex: none;
@@ -600,6 +1008,99 @@ export default {
 }
 .queueSinger {
   opacity: .6;
+}
+.queueStem {
+  flex: none;
+  max-width: 170px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  color: #ffd25a;
+}
+.queueStemError {
+  color: #ff7b7b;
+}
+.stemReady {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 9px;
+  border: 1px solid rgba(7, 197, 86, .45);
+  background-color: rgba(7, 197, 86, .14);
+  color: #22b35e;
+  font-size: 11px;
+  line-height: 1.5;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.audioReady {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 9px;
+  border: 1px solid rgba(64, 158, 255, .4);
+  background-color: rgba(64, 158, 255, .12);
+  color: #4a9bf5;
+  font-size: 11px;
+  line-height: 1.5;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.stemPanel {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background-color: var(--color-primary-light-400-alpha-700);
+}
+.stemPanelText {
+  font-size: 12px;
+  line-height: 1.5;
+  opacity: .85;
+}
+.stemBar {
+  margin-top: 6px;
+  height: 5px;
+  border-radius: 3px;
+  background-color: var(--color-primary-light-500-alpha-700);
+  overflow: hidden;
+}
+.stemFill {
+  height: 100%;
+  border-radius: 3px;
+  background-color: var(--color-primary);
+  transition: width .25s linear;
+}
+.cachedList {
+  max-height: 260px;
+  margin-top: 8px;
+}
+.cacheActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.cacheStats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 13px;
+  opacity: .85;
+}
+.cacheRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+}
+.cacheInput {
+  width: 110px;
+}
+.cachePath {
+  margin-top: 8px;
+  font-size: 11px;
+  opacity: .5;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 .queueBy {
   flex: none;
@@ -633,15 +1134,6 @@ export default {
   border-radius: 10px;
   font-size: 12px;
   color: #fff;
-}
-.ok {
-  background-color: #07c556;
-}
-.warn {
-  background-color: #e6a23c;
-}
-.errorBadge {
-  background-color: #e46;
 }
 .badge-ok {
   background-color: #07c556;

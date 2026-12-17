@@ -877,3 +877,9 @@ export const onKtvStatus = (listener: LX.IpcRendererEventListenerParams<LX.Ktv.S
     rendererOff(KTV_RENDERER_EVENT_NAME.status, listener)
   }
 }
+export const onKtvStem = (listener: LX.IpcRendererEventListenerParams<LX.Ktv.StemEvent>): RemoveListener => {
+  rendererOn(KTV_RENDERER_EVENT_NAME.stem, listener)
+  return () => {
+    rendererOff(KTV_RENDERER_EVENT_NAME.stem, listener)
+  }
+}

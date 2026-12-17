@@ -14,6 +14,7 @@ module.exports = {
     'font-list': 'font-list',
     'better-sqlite3': 'better-sqlite3',
     'electron-font-manager': 'electron-font-manager',
+    'onnxruntime-node': 'onnxruntime-node',
     bufferutil: 'bufferutil',
     'utf-8-validate': 'utf-8-validate',
   },

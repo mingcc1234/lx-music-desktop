@@ -21,6 +21,8 @@ declare namespace LX {
 
     interface Status {
       status: 'playing' | 'paused' | 'error' | 'stoped'
+      // 当前桌面播放器播放的是否为 KTV 会话中的歌曲
+      isKtv: boolean
       name: string
       singer: string
       albumName: string

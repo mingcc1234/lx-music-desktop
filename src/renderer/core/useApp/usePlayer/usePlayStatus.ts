@@ -10,6 +10,7 @@ import { pause, play, playNext, playPrev } from '@renderer/core/player'
 import { playProgress } from '@renderer/store/player/playProgress'
 import { appSetting } from '@renderer/store/setting'
 import { lyric } from '@renderer/store/player/lyric'
+import { ktv } from '@renderer/store/ktv'
 
 export default () => {
   // const setVisibleDesktopLyric = useCommit('setVisibleDesktopLyric')
@@ -40,6 +41,7 @@ export default () => {
     await updateCollectStatus()
     sendPlayerStatus({
       collect,
+      isKtv: ktv.hostPlaying,
       name: musicInfo.name,
       singer: musicInfo.singer,
       albumName: musicInfo.album,
