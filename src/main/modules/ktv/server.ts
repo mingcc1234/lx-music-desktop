@@ -3,7 +3,7 @@ import path from 'node:path'
 import fs from 'node:fs'
 import os from 'node:os'
 import type { Socket } from 'node:net'
-import type { Duplex } from 'node:stream'
+import { Readable, type Duplex } from 'node:stream'
 import { WebSocketServer, WebSocket } from 'ws'
 import qrcode from 'qrcode-generator'
 import { getAddress } from '@common/utils/nodejs'
@@ -14,6 +14,8 @@ import * as session from './session'
 import { request } from './bridge'
 import { diagnose } from './diagnose'
 import { clearLyricCache, getLyric } from './lyric'
+import * as songs from './songs'
+import * as recordings from './recordings'
 
 const API_PREFIX = '/ktv'
 const MAX_BODY_SIZE = 512 * 1024
@@ -37,6 +39,9 @@ let heartbeatTimer: NodeJS.Timeout | null = null
 let sockets = new Set<Socket>()
 let currentPort = '23333'
 let currentBindLan = true
+// 热门榜缓存，避免频繁请求音源
+const HOT_CACHE_TTL = 10 * 60 * 1000
+let hotCache: { at: number, list: LX.Music.MusicInfo[] } | null = null
 let status: LX.Ktv.Status = {
   status: false,
   message: '',
@@ -45,6 +50,7 @@ let status: LX.Ktv.Status = {
   address: [],
   hostName: os.hostname(),
   url: '',
+  fixedUrl: '',
   screenUrl: '',
   qr: '',
   ticketExpireAt: 0,
@@ -141,21 +147,34 @@ const createQr = (text: string) => {
   return qr.createDataURL(6, 8)
 }
 
-const buildJoinUrl = (port: string, ticket: string) => `http://${getLanAddress()}:${port}/ktv/?t=${ticket}`
-const buildScreenUrl = (port: string, ticket: string) => `http://${getLanAddress()}:${port}/ktv/screen?t=${ticket}`
+// 对外地址：可填公网域名/反向代理前缀（如 https://ktv.example.com 或 ktv.example.com:8443），留空则使用局域网 IP
+const getPublicOrigin = () => {
+  const raw = String(global.lx.appSetting['ktv.publicHost'] ?? '').trim().replace(/\/+$/, '')
+  if (!raw) return ''
+  return /^https?:\/\//i.test(raw) ? raw : `http://${raw}`
+}
+const buildBaseUrl = (port: string) => getPublicOrigin() || `http://${getLanAddress()}:${port}`
+
+const buildJoinUrl = (port: string, ticket: string) => `${buildBaseUrl(port)}/ktv/?t=${ticket}`
+// 大屏入口：不带票据，直接输入即可打开（开了「只允许扫码进入」时用带票据的 buildScreenJoinUrl）
+const buildScreenUrl = (port: string) => `${buildBaseUrl(port)}/ktv/screen`
+// 固定入口：不带票据，收藏后长期可用（没开「只允许扫码进入」时无需扫码、无需重新登录）
+const buildFixedUrl = (port: string) => `${buildBaseUrl(port)}/ktv/`
 
 export const getStatus = (): LX.Ktv.Status => {
   if (!status.status) return { ...status }
-  const url = buildJoinUrl(currentPort, auth.getTicket())
+  // 二维码内容保留带票据的地址，开启「只允许扫码进入」时扫码才能通过校验
+  const joinUrl = buildJoinUrl(currentPort, auth.getTicket())
   return {
     ...status,
     port: currentPort,
     bindLan: currentBindLan,
     address: getAddress(),
     hostName: os.hostname(),
-    url,
-    screenUrl: buildScreenUrl(currentPort, auth.getTicket()),
-    qr: createQr(url),
+    url: buildFixedUrl(currentPort),
+    fixedUrl: buildFixedUrl(currentPort),
+    screenUrl: buildScreenUrl(currentPort),
+    qr: createQr(joinUrl),
     ticketExpireAt: auth.getTicketExpireAt(),
   }
 }
@@ -168,10 +187,31 @@ const broadcast = (message: unknown) => {
   }
 }
 
+// 桌面端以约 10Hz 下发的频谱，仅广播给大屏（不写入快照，避免高频同步）
+export const sendSpectrum = (data: number[]) => {
+  if (!wss) return
+  broadcast({ type: 'spectrum', data })
+}
+
+// 桌面端以约 10Hz 下发的麦克风基频（大屏实时音高条用），仅广播给大屏。
+// 注意与升降调消息 type:'pitch'（semitones）区分，故名为 pitchLive。
+export const sendPitch = (freq: number, rms: number) => {
+  if (!wss) return
+  broadcast({ type: 'pitchLive', data: { freq, rms } })
+}
+
 const handleSessionUpdate = (snapshot: LX.Ktv.SessionSnapshot) => {
   broadcast({ type: 'state', data: snapshot.state })
   broadcast({ type: 'queue', data: snapshot.queue })
   broadcast({ type: 'history', data: snapshot.history })
+  broadcast({ type: 'lyric', data: snapshot.lyric })
+  broadcast({ type: 'vocal', data: { mode: snapshot.vocalMode, guideLevel: snapshot.guideLevel } })
+  broadcast({ type: 'pitch', data: { semitones: snapshot.pitch } })
+  broadcast({ type: 'mic', data: { volume: snapshot.micVolume, muted: snapshot.micMuted, musicVolume: snapshot.musicVolume } })
+  broadcast({ type: 'reverb', data: { preset: snapshot.reverb } })
+  broadcast({ type: 'playback', data: { owner: snapshot.playbackOwner, playUrl: snapshot.playUrl } })
+  broadcast({ type: 'recording', data: { recording: snapshot.recording } })
+  broadcast({ type: 'score', data: snapshot.lastScore })
   sendEvent(KTV_RENDERER_EVENT_NAME.status, snapshot)
 }
 
@@ -189,7 +229,9 @@ const routeApi = async(req: http.IncomingMessage, res: http.ServerResponse, url:
     return
   }
 
-  if (!auth.checkRateLimit(ip)) {
+  // 只对写操作限流，只读请求（会话/选歌/歌词等）不占用配额；浏览器进度上报属于播放心跳，也不占配额
+  const isWrite = method != 'GET' && method != 'HEAD' && apiPath != '/api/progress'
+  if (!auth.checkRateLimit(ip, isWrite)) {
     sendJson(res, 429, { ok: false, message: '操作太频繁，请稍后再试' })
     return
   }
@@ -263,7 +305,8 @@ const routeApi = async(req: http.IncomingMessage, res: http.ServerResponse, url:
 
   const token = getToken(req, url)
   if (!auth.verifyToken(token)) {
-    sendJson(res, 401, { ok: false, code: 'token_invalid', message: '登录已失效，请刷新页面重新进入' })
+    // 前端会在收到 401 后静默重新进入并重放请求，这里不引导用户手动刷新
+    sendJson(res, 401, { ok: false, code: 'token_invalid', message: '登录状态已过期' })
     return
   }
 
@@ -276,6 +319,33 @@ const routeApi = async(req: http.IncomingMessage, res: http.ServerResponse, url:
   if (apiPath == '/api/invite' && method == 'GET') {
     const current = getStatus()
     sendJson(res, 200, { ok: true, data: { url: current.url, qr: current.qr } })
+    return
+  }
+
+  // 首字母 + 字数点歌：浏览「家人搜过/点过的歌」内存索引
+  if (apiPath == '/api/songs' && method == 'GET') {
+    const initial = (url.searchParams.get('initial') ?? '').trim()
+    const chars = Number(url.searchParams.get('chars'))
+    const data = songs.query({
+      initial: initial && initial.toUpperCase() != 'ALL' ? initial : '',
+      charCount: Number.isFinite(chars) && chars > 0 ? chars : 0,
+    })
+    sendJson(res, 200, { ok: true, data })
+    return
+  }
+
+  // 热门榜入口：聚合各音源热歌榜首页，带 10 分钟缓存
+  if (apiPath == '/api/hot' && method == 'GET') {
+    try {
+      if (!hotCache || Date.now() - hotCache.at > HOT_CACHE_TTL) {
+        const list = await request<LX.Music.MusicInfo[]>('hot', {}, 30000)
+        hotCache = { at: Date.now(), list: list ?? [] }
+        songs.addSongs(hotCache.list)
+      }
+      sendJson(res, 200, { ok: true, data: hotCache.list })
+    } catch (err: any) {
+      sendJson(res, 503, { ok: false, message: err?.message ?? '热门榜获取失败' })
+    }
     return
   }
 
@@ -314,6 +384,7 @@ const routeApi = async(req: http.IncomingMessage, res: http.ServerResponse, url:
         return null
       })
     if (!list) return
+    songs.addSongs(list)
     sendJson(res, 200, { ok: true, data: list })
     return
   }
@@ -328,6 +399,23 @@ const routeApi = async(req: http.IncomingMessage, res: http.ServerResponse, url:
     }
     const nickname = auth.getNickname(token) ?? '家人'
     const result = session.addToQueue(body?.musicInfo, nickname, body?.top === true)
+    if (result.ok) songs.addSong(body?.musicInfo)
+    sendJson(res, result.ok ? 200 : (result.code == 'limit' ? 409 : 400), result)
+    return
+  }
+
+  // 超出「每人最多点歌数」时，替换掉自己最早点的一首再入队
+  if (apiPath == '/api/queue/replace' && method == 'POST') {
+    let body: any
+    try {
+      body = await readBody(req)
+    } catch (err: any) {
+      sendJson(res, 400, { ok: false, message: err.message })
+      return
+    }
+    const nickname = auth.getNickname(token) ?? '家人'
+    const result = session.replaceOldestAndAdd(body?.musicInfo, nickname, body?.top === true)
+    if (result.ok) songs.addSong(body?.musicInfo)
     sendJson(res, result.ok ? 200 : 400, result)
     return
   }
@@ -367,11 +455,188 @@ const routeApi = async(req: http.IncomingMessage, res: http.ServerResponse, url:
       return
     }
     const result = session.control(body?.action, body?.value)
+    if (result.ok && session.isBrowserOwner()) {
+      // 模式 B：播放/暂停/进度/重唱等指令同步广播给大屏浏览器执行
+      const action = body?.action
+      if (action == 'play' || action == 'pause' || action == 'seek') {
+        broadcast({ type: 'action', data: { action, value: body?.value } })
+      } else if (action == 'replay') {
+        broadcast({ type: 'action', data: { action: 'replay', value: 0 } })
+      }
+    }
     sendJson(res, result.ok ? 200 : 400, result)
     return
   }
 
+  // 模式 B：大屏浏览器上报播放进度/暂停状态/播完
+  if (apiPath == '/api/progress' && method == 'POST') {
+    let body: any
+    try {
+      body = await readBody(req)
+    } catch (err: any) {
+      sendJson(res, 400, { ok: false, message: err.message })
+      return
+    }
+    const result = session.reportBrowserProgress(body || {})
+    sendJson(res, result.ok ? 200 : 400, result)
+    return
+  }
+
+  // 气氛音效：掌声 / 喝彩 / 嘘声，主机侧独立播放
+  if (apiPath == '/api/effect' && method == 'POST') {
+    let body: any
+    try {
+      body = await readBody(req)
+    } catch (err: any) {
+      sendJson(res, 400, { ok: false, message: err.message })
+      return
+    }
+    const result = session.playEffect(body?.kind)
+    sendJson(res, result.ok ? 200 : 429, result)
+    return
+  }
+
+  // 模式 B：发声方切换（desktop 桌面播放器 / browser 浏览器 <audio>）
+  if (apiPath == '/api/playback' && method == 'POST') {
+    let body: any
+    try {
+      body = await readBody(req)
+    } catch (err: any) {
+      sendJson(res, 400, { ok: false, message: err.message })
+      return
+    }
+    const result = session.setPlaybackOwner(body?.owner)
+    sendJson(res, result.ok ? 200 : 400, result)
+    return
+  }
+
+  if (apiPath == '/api/recordings' && method == 'GET') {
+    const list = await recordings.list().catch(() => [])
+    sendJson(res, 200, { ok: true, data: list })
+    return
+  }
+
+  if (apiPath.startsWith('/api/recordings/') && apiPath.endsWith('/export') && method == 'POST') {
+    const id = decodeURIComponent(apiPath.slice('/api/recordings/'.length, -'/export'.length))
+    const result = await recordings.exportOne(id)
+    sendJson(res, result.ok ? 200 : 400, result)
+    return
+  }
+
+  if (apiPath.startsWith('/api/recordings/') && method == 'DELETE') {
+    const id = decodeURIComponent(apiPath.slice('/api/recordings/'.length))
+    const result = await recordings.remove(id)
+    sendJson(res, result.ok ? 200 : 404, result)
+    return
+  }
+
   sendJson(res, 404, { ok: false, message: 'Not Found' })
+}
+
+const resolveMusicUrl = async(musicInfo: LX.Music.MusicInfo) => {
+  const value = await request<string>('getUrl', { musicInfo }, 15000)
+  return typeof value == 'string' ? value : ''
+}
+
+// 模式 B：把在线音频经主进程反向代理给浏览器，支持 Range 以便拖动进度
+const proxyMusicStream = async(req: http.IncomingMessage, res: http.ServerResponse, musicInfo: LX.Music.MusicInfo) => {
+  let target = ''
+  try {
+    target = await resolveMusicUrl(musicInfo)
+  } catch (err: any) {
+    sendText(res, 502, err?.message ?? '音频地址获取失败')
+    return
+  }
+  if (!target) {
+    sendText(res, 502, '音频地址获取失败')
+    return
+  }
+  const headers: Record<string, string> = {}
+  if (typeof req.headers.range == 'string') headers.Range = req.headers.range
+  let upstream: Response
+  try {
+    upstream = await fetch(target, { headers })
+  } catch {
+    sendText(res, 502, '音频源连接失败')
+    return
+  }
+  if (!upstream.ok && upstream.status != 206) {
+    sendText(res, 502, `音频源返回 ${upstream.status}`)
+    return
+  }
+  const head: Record<string, string> = {
+    'Content-Type': upstream.headers.get('content-type') ?? 'audio/mpeg',
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  }
+  const len = upstream.headers.get('content-length')
+  if (len) head['Content-Length'] = len
+  const contentRange = upstream.headers.get('content-range')
+  if (contentRange) head['Content-Range'] = contentRange
+  res.writeHead(upstream.status == 206 ? 206 : 200, head)
+  if (req.method == 'HEAD' || !upstream.body) {
+    res.end()
+    return
+  }
+  const nodeStream = Readable.fromWeb(upstream.body as any)
+  req.on('close', () => {
+    void upstream.body?.cancel?.().catch(() => {})
+  })
+  nodeStream.on('error', () => {
+    try {
+      res.destroy()
+    } catch {}
+  })
+  nodeStream.pipe(res)
+}
+
+// 本地录音文件流（支持 Range）
+const serveRecording = (req: http.IncomingMessage, res: http.ServerResponse, id: string) => {
+  const found = recordings.getFilePath(id)
+  if (!found) {
+    sendText(res, 404, 'Not Found')
+    return
+  }
+  const stat = fs.statSync(found.file)
+  const range = req.headers.range
+  const type = 'audio/webm'
+  if (typeof range == 'string') {
+    const match = /bytes=(\d*)-(\d*)/.exec(range)
+    let start = match ? Number(match[1] || 0) : 0
+    let end = match && match[2] ? Number(match[2]) : stat.size - 1
+    if (Number.isNaN(start) || start < 0) start = 0
+    if (Number.isNaN(end) || end >= stat.size) end = stat.size - 1
+    if (start > end) {
+      res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` })
+      res.end()
+      return
+    }
+    res.writeHead(206, {
+      'Content-Type': type,
+      'Content-Length': end - start + 1,
+      'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+      'Accept-Ranges': 'bytes',
+      'Cache-Control': 'no-store',
+    })
+    if (req.method == 'HEAD') {
+      res.end()
+      return
+    }
+    fs.createReadStream(found.file, { start, end }).pipe(res)
+    return
+  }
+  res.writeHead(200, {
+    'Content-Type': type,
+    'Content-Length': stat.size,
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'no-store',
+  })
+  if (req.method == 'HEAD') {
+    res.end()
+    return
+  }
+  fs.createReadStream(found.file).pipe(res)
 }
 
 const handleRequest = (req: http.IncomingMessage, res: http.ServerResponse) => {
@@ -384,6 +649,16 @@ const handleRequest = (req: http.IncomingMessage, res: http.ServerResponse) => {
     return
   }
 
+  if (pathname == '/') {
+    res.writeHead(302, { Location: '/ktv/screen' })
+    res.end()
+    return
+  }
+  if (pathname == '/favicon.ico') {
+    res.writeHead(204)
+    res.end()
+    return
+  }
   if (pathname == '/ktv') {
     res.writeHead(302, { Location: '/ktv/' })
     res.end()
@@ -406,6 +681,37 @@ const handleRequest = (req: http.IncomingMessage, res: http.ServerResponse) => {
   // 电视/投影大屏入口
   if (subPath == '/screen' || subPath == '/screen/') {
     serveStatic(res, '/screen.html')
+    return
+  }
+
+  // 模式 B：浏览器发声使用的音频反向代理（原曲 / 伴奏），支持 Range
+  if ((subPath.startsWith('/audio/') || subPath.startsWith('/accompaniment/')) &&
+    (req.method == 'GET' || req.method == 'HEAD')) {
+    const token = getToken(req, url)
+    if (!auth.verifyToken(token)) {
+      sendText(res, 401, 'Unauthorized')
+      return
+    }
+    const queueId = decodeURIComponent(subPath.slice(subPath.indexOf('/', 1) + 1))
+    const item = session.findQueueItem(queueId)
+    if (!item) {
+      sendText(res, 404, 'Not Found')
+      return
+    }
+    void proxyMusicStream(req, res, item.musicInfo).catch(() => {
+      if (!res.headersSent) sendText(res, 500, 'Server Error')
+    })
+    return
+  }
+
+  // 录音回放
+  if (subPath.startsWith('/recording/') && (req.method == 'GET' || req.method == 'HEAD')) {
+    const token = getToken(req, url)
+    if (!auth.verifyToken(token)) {
+      sendText(res, 401, 'Unauthorized')
+      return
+    }
+    serveRecording(req, res, decodeURIComponent(subPath.slice('/recording/'.length)))
     return
   }
 
@@ -512,6 +818,7 @@ export const stopServer = async(): Promise<LX.Ktv.Status> => {
       status: false,
       message: '',
       url: '',
+      fixedUrl: '',
       screenUrl: '',
       qr: '',
       address: [],
@@ -527,6 +834,7 @@ export const stopServer = async(): Promise<LX.Ktv.Status> => {
     status: false,
     message: '',
     url: '',
+    fixedUrl: '',
     screenUrl: '',
     qr: '',
     address: [],
@@ -564,8 +872,9 @@ export const startServer = async(port: string, bindLan: boolean): Promise<LX.Ktv
       bindLan: currentBindLan,
       address: getAddress(),
       hostName: os.hostname(),
-      url: buildJoinUrl(currentPort, auth.getTicket()),
-      screenUrl: buildScreenUrl(currentPort, auth.getTicket()),
+      url: buildFixedUrl(currentPort),
+      fixedUrl: buildFixedUrl(currentPort),
+      screenUrl: buildScreenUrl(currentPort),
       qr: '',
       ticketExpireAt: auth.getTicketExpireAt(),
     }

@@ -39,6 +39,12 @@ export default () => {
     void handleEnable(true, appSetting['ktv.port'], bindLan)
   })
 
+  // 对外域名变化无需重启服务，仅刷新状态让二维码/地址更新
+  watch(() => appSetting['ktv.publicHost'], () => {
+    if (!appSetting['ktv.enable']) return
+    void sendKtvAction<LX.Ktv.Status>('status').then(applyStatus).catch(() => {})
+  })
+
   if (appSetting['ktv.enable']) {
     void handleEnable(true, appSetting['ktv.port'], appSetting['ktv.bindLan'])
   }

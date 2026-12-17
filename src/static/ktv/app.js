@@ -4,6 +4,7 @@
 
   var TOKEN_KEY = 'lx_ktv_token'
   var NICKNAME_KEY = 'lx_ktv_nickname'
+  var DEFAULT_NICKNAME_KEY = 'lx_ktv_default_nickname'
   var MAX_RETRY_DELAY = 8000
   var PLAY_PENDING_TTL = 2000
   var VOLUME_PENDING_TTL = 3000
@@ -11,6 +12,8 @@
   var FAV_KEY = 'lx_ktv_favorites'
   var MAX_FAVORITES = 30
   var SOURCE_LABEL = { kw: '酷我', kg: '酷狗', tx: 'QQ', wy: '网易', mg: '咪咕', local: '本地' }
+  // 导唱模式下原唱残留占比可选档位（与主进程一致）
+  var GUIDE_LEVELS = [0, 0.15, 0.3, 0.5]
 
   var app = {
     token: '',
@@ -24,12 +27,43 @@
     retryTimer: null,
     seekDragging: false,
     volumeDragging: false,
+    // 伴奏/人声音量滑块拖动中（不依赖 activeElement，部分手机浏览器触摸滑块不聚焦）
+    micDragging: { volume: false, musicVolume: false },
     toastTimer: null,
     tab: 'search',
     lastQueueLength: -1,
-    rejoining: false,
+    rejoinPromise: null,
     pendingPlay: null,
     pendingVolume: null,
+    // 伴奏/人声音量待主机确认的目标值（百分比）：{ target, at }
+    pendingMic: { volume: null, musicVolume: null },
+    // 首字母 + 字数点歌
+    listMode: 'search',
+    indexList: [],
+    indexCounts: {},
+    indexLetter: '',
+    charFilter: 0,
+    // 热门榜
+    hotList: [],
+    hotLoaded: false,
+    hotLoading: false,
+    // 歌词字号档位与偏移（秒）
+    lyric: { font: 1, offset: 0 },
+    // 演唱声态：original 原唱 / cut 伴唱 / guide 导唱
+    vocal: { mode: 'original', guideLevel: 0.3 },
+    // 升降调（半音），0 为原调
+    pitch: 0,
+    // 麦克风/伴奏音量（0~1）与麦克风静音
+    mic: { volume: 1, muted: false, musicVolume: 1 },
+    // 麦克风混响预设：off / bright / warm / hall
+    reverb: 'off',
+    // 录音：主机是否正在录音 + 录音列表
+    recording: false,
+    recordings: [],
+    recordingsLoaded: false,
+    recordingsLoading: false,
+    // 发声方：desktop 桌面播放器 / browser 浏览器
+    playbackOwner: 'desktop',
   }
 
   var dom = {}
@@ -69,14 +103,24 @@
     dom.heroDur = $('hero-dur')
 
     dom.tabSearch = $('tab-search')
+    dom.tabHot = $('tab-hot')
     dom.tabQueue = $('tab-queue')
     dom.tabHistory = $('tab-history')
     dom.tabFav = $('tab-fav')
+    dom.tabRecord = $('tab-record')
     dom.queueBadge = $('queue-badge')
+    dom.panelRecord = $('panel-record')
+    dom.recordings = $('recordings')
+    dom.recordCount = $('record-count')
+    dom.btnRecord = $('btn-record')
+    dom.effectSeg = $('effect-seg')
     dom.panelSearch = $('panel-search')
+    dom.panelHot = $('panel-hot')
     dom.panelQueue = $('panel-queue')
     dom.panelHistory = $('panel-history')
     dom.panelFavorite = $('panel-favorite')
+    dom.hotList = $('hot')
+    dom.hotStatus = $('hot-status')
 
     dom.searchForm = $('search-form')
     dom.searchInput = $('search-input')
@@ -84,6 +128,8 @@
     dom.searchStatus = $('search-status')
     dom.searchIntro = $('search-intro')
     dom.quickKeywords = $('quick-keywords')
+    dom.azBar = $('az-bar')
+    dom.charFilter = $('char-filter')
     dom.results = $('results')
 
     dom.queue = $('queue')
@@ -111,12 +157,35 @@
     dom.seekInput = $('seek-input')
     dom.volumeInput = $('volume-input')
     dom.volumeVal = $('volume-val')
+    dom.lyricFontVal = $('lyric-font-val')
+    dom.lyricOffsetVal = $('lyric-offset-val')
+    dom.vocalSeg = $('vocal-seg')
+    dom.guideRow = $('guide-row')
+    dom.guideVal = $('guide-val')
+    dom.pitchVal = $('pitch-val')
+    dom.musicVolume = $('music-volume')
+    dom.musicVolumeVal = $('music-volume-val')
+    dom.micVolume = $('mic-volume')
+    dom.micVolumeVal = $('mic-volume-val')
+    dom.micMute = $('mic-mute')
+    dom.reverbBtns = Array.prototype.slice.call(document.querySelectorAll('[data-reverb]'))
+    dom.effectBtns = dom.effectSeg ? Array.prototype.slice.call(dom.effectSeg.querySelectorAll('[data-effect]')) : []
 
     dom.toast = $('toast')
     dom.playButtons = document.querySelectorAll('[data-control="toggle"]')
   }
 
+  // token 过期时静默重新进入并重放请求，用户不会再看到「登录已失效」
   function api(path, options) {
+    return apiRequest(path, options).catch(function (err) {
+      if (!err || err.code !== 'token_invalid') throw err
+      return ensureJoined().then(function () {
+        return apiRequest(path, options)
+      })
+    })
+  }
+
+  function apiRequest(path, options) {
     options = options || {}
     var headers = { 'Content-Type': 'application/json' }
     if (app.token) headers.Authorization = 'Bearer ' + app.token
@@ -130,11 +199,18 @@
         return { ok: false, message: '服务器返回异常' }
       }).then(function (data) {
         if (res.status === 401) {
-          handleUnauthorized()
-          throw new Error(data.message || '登录已失效')
+          var unauthorized = new Error(data.message || '登录状态已过期')
+          unauthorized.code = data.code || 'token_invalid'
+          throw unauthorized
         }
         if (!res.ok || data.ok === false) {
-          throw new Error(data.message || '请求失败')
+          var error = new Error(data.message || '请求失败')
+          error.code = data.code
+          error.limit = data.limit
+          error.status = res.status
+          // 429 是限流，不是登录失效，调用方需区别对待
+          error.rateLimited = res.status === 429
+          throw error
         }
         return data.data === undefined ? data : data.data
       })
@@ -221,10 +297,21 @@
         toast(data.message || '已点歌')
       })
       .catch(function (err) {
+        // 达到「每人最多点歌数」时给一次「替换自己最早一首」的机会
+        if (err && err.code === 'limit') {
+          if (window.confirm((err.message || '已达点歌上限') + '。是否替换掉你最早点的一首？')) {
+            return api('/queue/replace', { method: 'POST', body: { musicInfo: musicInfo } })
+              .then(function (data) { toast(data.message || '已替换') })
+              .catch(function (err2) { toast(err2.message) })
+          }
+          toast(err.message)
+          return
+        }
         toast(err.message)
       })
       .finally(function () {
         if (button) button.disabled = false
+        refreshIndexCounts()
       })
   }
 
@@ -258,21 +345,35 @@
     dom.mainView.hidden = false
     dom.remoteDock.hidden = false
     dom.myNickname.textContent = app.nickname ? '我是 ' + app.nickname : '我是家人'
+    refreshIndexCounts()
   }
 
-  function handleUnauthorized() {
+  // 首次进入时自动生成一个家人昵称并记住：固定网址无需输入昵称即可进入
+  function getDefaultNickname() {
+    var saved = localStorage.getItem(DEFAULT_NICKNAME_KEY)
+    if (saved) return saved
+    saved = '家人' + String(Math.floor(10 + Math.random() * 90))
+    localStorage.setItem(DEFAULT_NICKNAME_KEY, saved)
+    return saved
+  }
+
+  // 静默重新进入：token 过期（服务重启、换浏览器等）时用记住的昵称换新 token，
+  // 并发请求合并为一次，成功后由调用方重放原请求，用户只会看到操作成功
+  function ensureJoined() {
+    if (app.rejoinPromise) return app.rejoinPromise
     app.token = ''
     localStorage.removeItem(TOKEN_KEY)
     closeWs()
-    if (!app.nickname) {
-      showJoin('登录已失效，请输入昵称重新进入')
-      return
-    }
-    if (app.rejoining) return
-    app.rejoining = true
-    join({ nickname: app.nickname, silent: true }).finally(function () {
-      app.rejoining = false
+    var task = join({ nickname: app.nickname || getDefaultNickname(), silent: true })
+    app.rejoinPromise = task
+    task.then(function () {
+      if (app.rejoinPromise === task) app.rejoinPromise = null
+    }, function (err) {
+      if (app.rejoinPromise === task) app.rejoinPromise = null
+      // 例如电脑端开启了「只允许扫码进入」：给出可操作的提示，引导扫码
+      showJoin(err && err.message ? err.message : '请扫描屏幕上的二维码进入')
     })
+    return task
   }
 
   function join(options) {
@@ -301,10 +402,8 @@
       connectWs()
       if (history.replaceState) history.replaceState(null, '', '/ktv/')
     }).catch(function (err) {
-      if (silent) {
-        showJoin(err.message)
-        return
-      }
+      // 静默进入由调用方（ensureJoined）负责提示，这里继续向上抛出
+      if (silent) throw err
       dom.joinError.textContent = err.message
     }).finally(function () {
       if (!silent) dom.joinBtn.disabled = false
@@ -326,6 +425,18 @@
       app.snapshot = session
       render()
     }).catch(function () {})
+  }
+
+  // 首屏加载会话失败：限流时保留登录态稍后重试，避免被误判为掉线而反复重登
+  function handleSessionLoadError(err) {
+    if (err && err.rateLimited) {
+      setTimeout(function () {
+        loadSession().catch(handleSessionLoadError)
+      }, 3000)
+      return
+    }
+    // token 失效（例如电脑重启过）时静默重新进入，不提示用户刷新
+    ensureJoined().catch(function () {})
   }
 
   function closeWs() {
@@ -393,6 +504,47 @@
       case 'history':
         app.snapshot.history = message.data
         renderHistory()
+        break
+      case 'lyric':
+        app.lyric = message.data || app.lyric
+        renderLyricControls()
+        break
+      case 'vocal':
+        app.vocal = {
+          mode: (message.data && message.data.mode) || 'original',
+          guideLevel: message.data && typeof message.data.guideLevel === 'number' ? message.data.guideLevel : app.vocal.guideLevel,
+        }
+        renderVocalControls()
+        break
+      case 'pitch':
+        app.pitch = Math.round(Number(message.data && message.data.semitones) || 0)
+        renderPitchControl()
+        break
+      case 'mic':
+        app.mic = {
+          volume: message.data && typeof message.data.volume === 'number' ? message.data.volume : app.mic.volume,
+          muted: !!(message.data && message.data.muted),
+          musicVolume: message.data && typeof message.data.musicVolume === 'number' ? message.data.musicVolume : app.mic.musicVolume,
+        }
+        renderMicControls()
+        break
+      case 'reverb':
+        app.reverb = (message.data && message.data.preset) || 'off'
+        renderReverbControl()
+        break
+      case 'recording':
+        app.recording = !!(message.data && message.data.recording)
+        renderRecordControl()
+        // 刚录完一首：若已打开录音页就顺手刷新列表
+        if (!app.recording && app.recordingsLoaded) loadRecordings(true)
+        break
+      case 'playback':
+        app.playbackOwner = (message.data && message.data.owner) || 'desktop'
+        break
+      case 'score':
+        if (message.data && typeof message.data.score === 'number') {
+          toast('本首娱乐评分：' + message.data.score + ' 分（非专业评判）')
+        }
         break
       case 'notice':
         toast(message.data && message.data.text)
@@ -465,9 +617,244 @@
   function render() {
     if (!app.snapshot) return
     dom.hostName.textContent = app.snapshot.hostName || '家庭K歌'
+    if (app.snapshot.lyric) app.lyric = app.snapshot.lyric
+    if (app.snapshot.vocalMode) app.vocal.mode = app.snapshot.vocalMode
+    if (typeof app.snapshot.guideLevel === 'number') app.vocal.guideLevel = app.snapshot.guideLevel
+    if (typeof app.snapshot.pitch === 'number') app.pitch = Math.round(app.snapshot.pitch)
+    if (typeof app.snapshot.micVolume === 'number') app.mic.volume = app.snapshot.micVolume
+    app.mic.muted = !!app.snapshot.micMuted
+    if (typeof app.snapshot.musicVolume === 'number') app.mic.musicVolume = app.snapshot.musicVolume
+    if (app.snapshot.reverb) app.reverb = app.snapshot.reverb
+    app.recording = !!app.snapshot.recording
+    if (app.snapshot.playbackOwner) app.playbackOwner = app.snapshot.playbackOwner
+    renderLyricControls()
+    renderVocalControls()
+    renderPitchControl()
+    renderMicControls()
+    renderReverbControl()
+    renderRecordControl()
     renderNowPlaying()
     renderQueue()
     renderHistory()
+  }
+
+  // 手机端遥控面板里的歌词字号 / 偏移显示
+  function renderLyricControls() {
+    var font = Math.min(2, Math.max(0, Math.floor(Number(app.lyric && app.lyric.font) || 0)))
+    var offset = Number(app.lyric && app.lyric.offset) || 0
+    dom.lyricFontVal.textContent = ['偏小', '标准', '偏大'][font]
+    dom.lyricOffsetVal.textContent = (offset > 0 ? '+' : '') + offset + 's'
+  }
+
+  function nearestGuideIndex(level) {
+    var best = 0
+    for (var i = 1; i < GUIDE_LEVELS.length; i++) {
+      if (Math.abs(GUIDE_LEVELS[i] - level) < Math.abs(GUIDE_LEVELS[best] - level)) best = i
+    }
+    return best
+  }
+
+  // 演唱声态：原唱 / 伴唱 / 导唱，导唱额外显示原音占比
+  function renderVocalControls() {
+    if (!dom.vocalSeg) return
+    var mode = app.vocal.mode || 'original'
+    var buttons = dom.vocalSeg.querySelectorAll('[data-vocal]')
+    for (var i = 0; i < buttons.length; i++) buttons[i].classList.toggle('is-active', buttons[i].dataset.vocal === mode)
+    dom.guideRow.hidden = mode !== 'guide'
+    var level = Number(app.vocal.guideLevel)
+    if (!isFinite(level)) level = 0.3
+    dom.guideVal.textContent = Math.round(level * 100) + '%'
+  }
+
+  // 升降调显示：0 显示“原调”，升为 +N，降为 -N
+  function renderPitchControl() {
+    var semitones = Math.round(Number(app.pitch) || 0)
+    semitones = Math.min(6, Math.max(-6, semitones))
+    dom.pitchVal.textContent = semitones === 0 ? '原调' : (semitones > 0 ? '+' : '') + semitones
+  }
+
+  /**
+   * 伴奏/人声音量待确认：主机广播追上目标值（或等待超时）就交还主机真实值，
+   * 避免连调时旧回包把滑块和数字拉回去
+   */
+  function confirmMicPending() {
+    var now = Date.now()
+    var keys = ['volume', 'musicVolume']
+    for (var i = 0; i < keys.length; i++) {
+      var key = keys[i]
+      var pending = app.pendingMic[key]
+      if (!pending) continue
+      var value = Number(app.mic[key])
+      if (!isFinite(value)) value = 0
+      var hostPercent = Math.round(Math.min(1, Math.max(0, value)) * 100)
+      if (Math.abs(hostPercent - pending.target) <= ECHO_EPSILON || now - pending.at > VOLUME_PENDING_TTL) {
+        app.pendingMic[key] = null
+      }
+    }
+  }
+
+  // 伴奏 / 人声音量与麦克风静音显示
+  function renderMicControls() {
+    if (!dom.micVolume) return
+    confirmMicPending()
+    var music = Math.round(Math.min(1, Math.max(0, Number(app.mic.musicVolume) || 0)) * 100)
+    var mic = Math.round(Math.min(1, Math.max(0, Number(app.mic.volume) || 0)) * 100)
+    // 拖动中或待主机确认时以本地目标为准，避免与主机旧回包打架
+    if (!app.micDragging.musicVolume) {
+      if (app.pendingMic.musicVolume) music = app.pendingMic.musicVolume.target
+      dom.musicVolume.value = String(music)
+      dom.musicVolumeVal.textContent = String(music)
+    }
+    if (!app.micDragging.volume) {
+      if (app.pendingMic.volume) mic = app.pendingMic.volume.target
+      dom.micVolume.value = String(mic)
+      dom.micVolumeVal.textContent = String(mic)
+    }
+    var muted = !!app.mic.muted
+    dom.micMute.classList.toggle('is-active', muted)
+    dom.micMute.setAttribute('aria-pressed', muted ? 'true' : 'false')
+    dom.micMute.textContent = muted ? '取消静音' : '静音'
+  }
+
+  // 混响预设按钮高亮
+  function renderReverbControl() {
+    for (var i = 0; i < dom.reverbBtns.length; i++) {
+      var btn = dom.reverbBtns[i]
+      btn.classList.toggle('is-active', btn.getAttribute('data-reverb') === app.reverb)
+    }
+  }
+
+  /* ---------- 录音（只存在电脑上；仅桌面发声模式可用） ---------- */
+
+  function renderRecordControl() {
+    if (!dom.btnRecord) return
+    dom.btnRecord.textContent = app.recording ? '停止录音' : '开始录音'
+    dom.btnRecord.classList.toggle('is-active', app.recording)
+    // 浏览器发声模式下电脑不产生声音，无法录音
+    dom.btnRecord.disabled = app.playbackOwner === 'browser'
+    dom.btnRecord.title = app.playbackOwner === 'browser' ? '当前是浏览器出声，无法录音' : ''
+  }
+
+  function loadRecordings(silent) {
+    if (app.recordingsLoading) return
+    app.recordingsLoading = true
+    if (!silent) dom.recordCount.textContent = '读取中…'
+    api('/recordings').then(function (list) {
+      app.recordings = list || []
+      app.recordingsLoaded = true
+      renderRecordings()
+    }).catch(function (err) {
+      if (!silent) {
+        dom.recordCount.textContent = '读取失败'
+        toast(err.message)
+      }
+    }).finally(function () {
+      app.recordingsLoading = false
+    })
+  }
+
+  function formatSize(bytes) {
+    var size = Number(bytes) || 0
+    if (size < 1024) return size + ' B'
+    if (size < 1024 * 1024) return (size / 1024).toFixed(0) + ' KB'
+    return (size / 1024 / 1024).toFixed(1) + ' MB'
+  }
+
+  function renderRecordings() {
+    if (!dom.recordings) return
+    dom.recordCount.textContent = app.recordings.length + ' 首'
+    dom.recordings.innerHTML = ''
+    if (!app.recordings.length) {
+      dom.recordings.appendChild(emptyBlock('🎙', '还没有录音，点上面的「开始录音」再唱一首吧'))
+      return
+    }
+    app.recordings.forEach(function (item) {
+      var musicInfo = item.musicInfo || {}
+      var row = el('div', 'row')
+      row.appendChild(el('span', 'row__cover', SOURCE_LABEL[musicInfo.source] || '♪'))
+
+      var meta = el('div', 'row__meta')
+      meta.appendChild(el('p', 'row__name', musicInfo.name || '未知歌曲'))
+      meta.appendChild(el('p', 'row__sub', [
+        musicInfo.singer || '未知歌手',
+        formatTime(item.duration),
+        formatSize(item.size),
+      ].join(' · ')))
+      row.appendChild(meta)
+
+      var actions = el('div', 'row__actions')
+
+      var playBtn = el('button', 'mini-btn mini-btn--text')
+      playBtn.type = 'button'
+      playBtn.setAttribute('aria-label', '回放')
+      playBtn.textContent = '回放'
+      playBtn.addEventListener('click', function () {
+        playRecording(item, playBtn)
+      })
+      actions.appendChild(playBtn)
+
+      var exportBtn = el('button', 'mini-btn mini-btn--text')
+      exportBtn.type = 'button'
+      exportBtn.setAttribute('aria-label', '导出')
+      exportBtn.textContent = '导出'
+      exportBtn.addEventListener('click', function () {
+        exportBtn.disabled = true
+        api('/recordings/' + encodeURIComponent(item.id) + '/export', { method: 'POST' })
+          .then(function (data) { toast(data.message || '已导出到电脑下载目录') })
+          .catch(function (err) { toast(err.message) })
+          .finally(function () { exportBtn.disabled = false })
+      })
+      actions.appendChild(exportBtn)
+
+      var delBtn = el('button', 'mini-btn')
+      delBtn.type = 'button'
+      delBtn.setAttribute('aria-label', '删除')
+      delBtn.innerHTML = ICON_DEL
+      delBtn.addEventListener('click', function () {
+        if (!window.confirm('删除这段录音？删掉后无法恢复。')) return
+        api('/recordings/' + encodeURIComponent(item.id), { method: 'DELETE' })
+          .then(function (data) { toast(data.message || '已删除'); loadRecordings(true) })
+          .catch(function (err) { toast(err.message) })
+      })
+      actions.appendChild(delBtn)
+
+      row.appendChild(actions)
+      dom.recordings.appendChild(row)
+    })
+  }
+
+  // 用内置浏览器播放录音：再次点击可停止
+  var recordingAudio = null
+  function playRecording(item, button) {
+    if (recordingAudio && !recordingAudio.paused) {
+      recordingAudio.pause()
+      recordingAudio = null
+      if (button) button.textContent = '回放'
+      return
+    }
+    if (!recordingAudio) recordingAudio = new Audio()
+    var url = '/ktv/recording/' + encodeURIComponent(item.id) + '?k=' + encodeURIComponent(app.token)
+    recordingAudio.src = url
+    recordingAudio.play().then(function () {
+      if (button) button.textContent = '停止'
+      toast('正在回放：' + ((item.musicInfo && item.musicInfo.name) || '录音'))
+    }).catch(function () {
+      toast('回放失败，可先导出到电脑再播放')
+    })
+    recordingAudio.onended = function () {
+      if (button) button.textContent = '回放'
+    }
+  }
+
+  function toggleRecord() {
+    if (app.playbackOwner === 'browser') {
+      toast('当前是浏览器出声，无法录音；请切回电脑出声')
+      return
+    }
+    var target = !app.recording
+    control('recording', target).then(function () {
+      // 不立即改 UI，等主机广播确认，避免误显示
+    })
   }
 
   function renderNowPlaying() {
@@ -572,6 +959,7 @@
       var name = el('p', 'row__name')
       name.appendChild(el('span', '', musicInfo.name || '未知歌曲'))
       if (isCurrent) name.appendChild(el('em', 'tag', '演唱中'))
+      if (item.unavailable) name.appendChild(el('em', 'tag', '暂不可播'))
       meta.appendChild(name)
       meta.appendChild(el('p', 'row__sub', [musicInfo.singer || '未知歌手', (item.requestedBy || '家人') + ' 点的'].join(' · ')))
       row.appendChild(meta)
@@ -668,32 +1056,161 @@
     })
   }
 
+  /* ---------- 首字母 + 字数点歌 ---------- */
+
+  var AZ_LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ#'.split('')
+
+  function buildAzBar() {
+    dom.azBar.innerHTML = ''
+    AZ_LETTERS.forEach(function (letter) {
+      var btn = el('button', 'az__key')
+      btn.type = 'button'
+      btn.textContent = letter
+      btn.dataset.letter = letter
+      btn.addEventListener('click', function () {
+        loadIndex(letter)
+      })
+      dom.azBar.appendChild(btn)
+    })
+  }
+
+  function azKeys() {
+    return dom.azBar.querySelectorAll('.az__key')
+  }
+
+  function applyAzCounts() {
+    var keys = azKeys()
+    for (var i = 0; i < keys.length; i++) {
+      keys[i].classList.toggle('is-empty', !(app.indexCounts[keys[i].dataset.letter] > 0))
+    }
+  }
+
+  function refreshIndexCounts() {
+    api('/songs').then(function (data) {
+      app.indexCounts = (data && data.counts) || {}
+      applyAzCounts()
+    }).catch(function () {})
+  }
+
+  // 歌名字数：去掉空白后计字；「5 字以上」用 >=5 匹配
+  function rowMusicInfo(entry) {
+    return entry && entry.musicInfo ? entry.musicInfo : entry
+  }
+
+  function matchCharFilter(entry) {
+    if (!app.charFilter) return true
+    var count = String(rowMusicInfo(entry).name || '').replace(/\s+/g, '').length
+    return app.charFilter >= 5 ? count >= 5 : count === app.charFilter
+  }
+
+  function loadIndex(letter) {
+    app.listMode = 'index'
+    app.indexLetter = letter
+    dom.searchIntro.hidden = true
+    dom.searchBtn.disabled = true
+    var keys = azKeys()
+    for (var i = 0; i < keys.length; i++) keys[i].classList.toggle('is-active', keys[i].dataset.letter === letter)
+    dom.searchStatus.textContent = '正在找「' + (letter === '#' ? '其它' : letter) + '」开头的歌…'
+    dom.searchStatus.classList.remove('is-error')
+    api('/songs?initial=' + encodeURIComponent(letter)).then(function (data) {
+      app.indexList = (data && data.items) || []
+      app.indexCounts = (data && data.counts) || {}
+      applyAzCounts()
+      renderResults()
+      updateIndexStatus()
+    }).catch(function (err) {
+      dom.searchStatus.textContent = err.message
+      dom.searchStatus.classList.add('is-error')
+    }).finally(function () {
+      dom.searchBtn.disabled = false
+    })
+  }
+
+  function updateIndexStatus() {
+    var label = app.indexLetter === '#' ? '其它' : app.indexLetter
+    if (!app.indexList.length) {
+      dom.searchStatus.textContent = '还没有「' + label + '」开头的歌，先搜一次喜欢的歌，下次点首字母就能找到'
+      return
+    }
+    dom.searchStatus.textContent = '「' + label + '」开头 ' + app.indexList.filter(matchCharFilter).length + ' 首，点右侧「点歌」'
+  }
+
+  function updateSearchStatus() {
+    if (!app.searchList.length) return
+    dom.searchStatus.textContent = '找到 ' + app.searchList.filter(matchCharFilter).length + ' 首，点击右侧「点歌」'
+  }
+
+  function clearAzActive() {
+    var keys = azKeys()
+    for (var i = 0; i < keys.length; i++) keys[i].classList.remove('is-active')
+  }
+
+  function songRow(musicInfo, index) {
+    var row = el('div', 'row')
+
+    row.appendChild(el('span', 'row__cover' + (index % 3 === 1 ? ' row__cover--alt' : ''), SOURCE_LABEL[musicInfo.source] || '♪'))
+
+    var meta = el('div', 'row__meta')
+    meta.appendChild(el('p', 'row__name', musicInfo.name || '未知歌曲'))
+    meta.appendChild(el('p', 'row__sub', [musicInfo.singer, musicInfo.interval].filter(Boolean).join(' · ') || '未知歌手'))
+    row.appendChild(meta)
+
+    row.appendChild(renderFavoriteButton(musicInfo))
+
+    var btn = el('button', 'row__add')
+    btn.type = 'button'
+    btn.innerHTML = ICON_PLUS
+    btn.appendChild(el('span', '', '点歌'))
+    btn.addEventListener('click', function () {
+      queueMusic(musicInfo, btn)
+    })
+    row.appendChild(btn)
+
+    return row
+  }
+
   function renderResults() {
     dom.results.innerHTML = ''
-    var list = app.searchList
-    if (!list.length) return
-    list.forEach(function (musicInfo, index) {
-      var row = el('div', 'row')
+    var source = app.listMode === 'index' ? app.indexList : app.searchList
+    if (!source.length) return
+    var list = source.filter(matchCharFilter)
+    if (!list.length) {
+      dom.results.appendChild(emptyBlock('🔍', '当前字数下没有歌曲，换个字数试试'))
+      return
+    }
+    list.forEach(function (entry, index) {
+      dom.results.appendChild(songRow(rowMusicInfo(entry), index))
+    })
+  }
 
-      row.appendChild(el('span', 'row__cover' + (index % 3 === 1 ? ' row__cover--alt' : ''), SOURCE_LABEL[musicInfo.source] || '♪'))
+  function renderHot() {
+    dom.hotList.innerHTML = ''
+    app.hotList.forEach(function (musicInfo, index) {
+      dom.hotList.appendChild(songRow(musicInfo, index))
+    })
+  }
 
-      var meta = el('div', 'row__meta')
-      meta.appendChild(el('p', 'row__name', musicInfo.name || '未知歌曲'))
-      meta.appendChild(el('p', 'row__sub', [musicInfo.singer, musicInfo.interval].filter(Boolean).join(' · ') || '未知歌手'))
-      row.appendChild(meta)
-
-      row.appendChild(renderFavoriteButton(musicInfo))
-
-      var btn = el('button', 'row__add')
-      btn.type = 'button'
-      btn.innerHTML = ICON_PLUS
-      btn.appendChild(el('span', '', '点歌'))
-      btn.addEventListener('click', function () {
-        queueMusic(musicInfo, btn)
-      })
-      row.appendChild(btn)
-
-      dom.results.appendChild(row)
+  function loadHot() {
+    if (app.hotLoading) return
+    app.hotLoading = true
+    dom.hotStatus.classList.remove('is-error')
+    dom.hotStatus.textContent = '正在整理各平台热歌…'
+    api('/hot').then(function (list) {
+      app.hotList = list || []
+      app.hotLoaded = true
+      if (app.hotList.length) {
+        dom.hotStatus.textContent = '各平台热歌榜前排 ' + app.hotList.length + ' 首，点右侧「点歌」'
+        renderHot()
+        refreshIndexCounts()
+      } else {
+        dom.hotStatus.textContent = '暂时没取到热门榜，先用搜索找歌吧'
+        dom.hotList.appendChild(emptyBlock('🔥', '热门榜暂时不可用，换个网络或稍后再试'))
+      }
+    }).catch(function (err) {
+      dom.hotStatus.textContent = err.message
+      dom.hotStatus.classList.add('is-error')
+    }).finally(function () {
+      app.hotLoading = false
     })
   }
 
@@ -701,20 +1218,29 @@
     app.tab = tab
     var tabs = [
       { key: 'search', tab: dom.tabSearch, panel: dom.panelSearch },
+      { key: 'hot', tab: dom.tabHot, panel: dom.panelHot },
       { key: 'queue', tab: dom.tabQueue, panel: dom.panelQueue },
       { key: 'history', tab: dom.tabHistory, panel: dom.panelHistory },
       { key: 'favorite', tab: dom.tabFav, panel: dom.panelFavorite },
+      { key: 'record', tab: dom.tabRecord, panel: dom.panelRecord },
     ]
     tabs.forEach(function (entry) {
       var active = entry.key === tab
       entry.tab.classList.toggle('is-active', active)
       entry.panel.hidden = !active
     })
+    if (tab === 'hot' && !app.hotLoaded) loadHot()
+    if (tab === 'record') {
+      renderRecordControl()
+      loadRecordings()
+    }
   }
 
   function runSearch(keyword) {
     keyword = (keyword || '').trim()
     if (!keyword) return
+    app.listMode = 'search'
+    clearAzActive()
     dom.searchInput.value = keyword
     dom.searchStatus.textContent = '搜索中…'
     dom.searchStatus.classList.remove('is-error')
@@ -725,8 +1251,9 @@
     api('/search', { method: 'POST', body: { keyword: keyword } }).then(function (list) {
       app.searchList = list || []
       if (app.searchList.length) {
-        dom.searchStatus.textContent = '找到 ' + app.searchList.length + ' 首，点击右侧「点歌」'
         renderResults()
+        updateSearchStatus()
+        refreshIndexCounts()
       } else {
         dom.searchStatus.textContent = '没有找到「' + keyword + '」，换个关键词试试'
         dom.results.appendChild(emptyBlock('🔍', '试试歌名加歌手，或者换一首'))
@@ -743,6 +1270,27 @@
     return api('/control', { method: 'POST', body: { action: action, value: value } })
       .then(function (data) { if (data && data.message && data.message !== 'ok') toast(data.message) })
       .catch(function (err) { toast(err.message) })
+  }
+
+  // 音量类滑块的发送队列：同一 action 串行发送且只保留最新值
+  // 快速连拖时不会因并发请求乱序把旧值落到主机，也不会把写配额打爆
+  var latestSenders = {}
+  function controlLatest(action, value) {
+    var slot = latestSenders[action]
+    if (!slot) slot = latestSenders[action] = { busy: false, pending: null }
+    slot.pending = { value: value }
+    if (slot.busy) return
+    slot.busy = true
+    var pump = function () {
+      if (!slot.pending) {
+        slot.busy = false
+        return
+      }
+      var next = slot.pending
+      slot.pending = null
+      control(action, next.value).then(pump)
+    }
+    pump()
   }
 
   function openSheet() {
@@ -773,6 +1321,9 @@
   }
 
   function bindEvents() {
+    // 最近一次拖动音量滑块的输入时间（用于抬起后收尾拖动状态）
+    var volumeDragInputAt = 0
+    var micDragInputAt = 0
     dom.joinForm.addEventListener('submit', function (event) {
       event.preventDefault()
       join()
@@ -781,13 +1332,26 @@
       localStorage.removeItem(TOKEN_KEY)
       app.token = ''
       closeWs()
-      showJoin('已退出，输入昵称可重新进入')
+      // 主动退出：保留记住的昵称，直接点「进入」即可（不影响固定网址）
+      showJoin('')
     })
 
     dom.tabSearch.addEventListener('click', function () { setTab('search') })
+    dom.tabHot.addEventListener('click', function () { setTab('hot') })
     dom.tabQueue.addEventListener('click', function () { setTab('queue') })
     dom.tabHistory.addEventListener('click', function () { setTab('history') })
     dom.tabFav.addEventListener('click', function () { setTab('favorite') })
+    dom.tabRecord.addEventListener('click', function () { setTab('record') })
+    dom.btnRecord.addEventListener('click', toggleRecord)
+
+    for (var e = 0; e < dom.effectBtns.length; e++) {
+      dom.effectBtns[e].addEventListener('click', function () {
+        var kind = this.getAttribute('data-effect')
+        api('/effect', { method: 'POST', body: { kind: kind } })
+          .then(function () { toast({ applause: '掌声来啦', cheer: '全场喝彩', boo: '嘘声一片' }[kind] || '已播放') })
+          .catch(function (err) { toast(err.message) })
+      })
+    }
 
     dom.btnClearQueue.addEventListener('click', function () {
       var queue = (app.snapshot && app.snapshot.queue) || []
@@ -806,6 +1370,18 @@
       var target = event.target
       while (target && target !== dom.quickKeywords && !target.dataset.keyword) target = target.parentNode
       if (target && target.dataset && target.dataset.keyword) runSearch(target.dataset.keyword)
+    })
+
+    dom.charFilter.addEventListener('click', function (event) {
+      var target = event.target
+      while (target && target !== dom.charFilter && target.dataset.chars === undefined) target = target.parentNode
+      if (!target || target.dataset.chars === undefined) return
+      app.charFilter = Number(target.dataset.chars) || 0
+      var chips = dom.charFilter.querySelectorAll('.chip--filter')
+      for (var i = 0; i < chips.length; i++) chips[i].classList.toggle('is-active', Number(chips[i].dataset.chars) === app.charFilter)
+      renderResults()
+      if (app.listMode === 'index') updateIndexStatus()
+      else updateSearchStatus()
     })
 
     dom.btnRemote.addEventListener('click', openSheet)
@@ -839,6 +1415,121 @@
       })
     }
 
+    var lyricButtons = document.querySelectorAll('[data-lyric]')
+    for (var k = 0; k < lyricButtons.length; k++) {
+      lyricButtons[k].addEventListener('click', function () {
+        var font = Math.min(2, Math.max(0, Math.floor(Number(app.lyric.font) || 0)))
+        var offset = Number(app.lyric.offset) || 0
+        var action = this.dataset.lyric
+        if (action === 'font-down') control('lyricFont', Math.max(0, font - 1))
+        else if (action === 'font-up') control('lyricFont', Math.min(2, font + 1))
+        else if (action === 'offset-down') control('lyricOffset', offset - 0.5)
+        else if (action === 'offset-up') control('lyricOffset', offset + 0.5)
+      })
+    }
+
+    var vocalButtons = document.querySelectorAll('[data-vocal]')
+    for (var v = 0; v < vocalButtons.length; v++) {
+      vocalButtons[v].addEventListener('click', function () {
+        app.vocal.mode = this.dataset.vocal
+        renderVocalControls()
+        control('vocalMode', this.dataset.vocal)
+      })
+    }
+
+    var guideButtons = document.querySelectorAll('[data-guide]')
+    for (var g = 0; g < guideButtons.length; g++) {
+      guideButtons[g].addEventListener('click', function () {
+        var level = Number(app.vocal.guideLevel)
+        if (!isFinite(level)) level = 0.3
+        var index = nearestGuideIndex(level)
+        index += this.dataset.guide === 'down' ? -1 : 1
+        index = Math.min(GUIDE_LEVELS.length - 1, Math.max(0, index))
+        app.vocal.guideLevel = GUIDE_LEVELS[index]
+        renderVocalControls()
+        control('guide', GUIDE_LEVELS[index])
+      })
+    }
+
+    var pitchButtons = document.querySelectorAll('[data-pitch]')
+    for (var p = 0; p < pitchButtons.length; p++) {
+      pitchButtons[p].addEventListener('click', function () {
+        var semitones = Math.round(Number(app.pitch) || 0)
+        semitones += this.dataset.pitch === 'down' ? -1 : 1
+        semitones = Math.min(6, Math.max(-6, semitones))
+        app.pitch = semitones
+        renderPitchControl()
+        control('pitch', semitones)
+      })
+    }
+
+    // 混响预设：关闭 / 明亮 / 温暖 / 空旷
+    for (var rb = 0; rb < dom.reverbBtns.length; rb++) {
+      dom.reverbBtns[rb].addEventListener('click', function () {
+        var preset = this.getAttribute('data-reverb')
+        if (!preset || preset === app.reverb) return
+        app.reverb = preset
+        renderReverbControl()
+        control('reverb', preset)
+      })
+    }
+
+    // 提交音量目标：记下待确认目标并按最新值串行发送给主机
+    var commitVolume = function (target) {
+      var state = getState()
+      app.pendingVolume = {
+        target: target,
+        at: Date.now(),
+        baseRev: typeof state.revision === 'number' ? state.revision : 0,
+      }
+      dom.volumeVal.textContent = String(target)
+      controlLatest('volume', target / 100)
+    }
+
+    var commitMic = function (kind) {
+      // kind: 'musicVolume' 伴奏 / 'volume' 人声
+      var input = kind === 'musicVolume' ? dom.musicVolume : dom.micVolume
+      var target = Number(input.value)
+      app.mic[kind] = target / 100
+      app.pendingMic[kind] = { target: target, at: Date.now() }
+      if (kind === 'musicVolume') {
+        dom.musicVolumeVal.textContent = String(target)
+        controlLatest('musicVolume', target / 100)
+      } else {
+        dom.micVolumeVal.textContent = String(target)
+        controlLatest('micVolume', target / 100)
+      }
+    }
+
+    dom.musicVolume.addEventListener('input', function () {
+      app.micDragging.musicVolume = true
+      // 拖动期间以手指位置为准，丢弃尚未落地的主机回包
+      app.pendingMic.musicVolume = null
+      micDragInputAt = Date.now()
+      dom.musicVolumeVal.textContent = dom.musicVolume.value
+    })
+    dom.musicVolume.addEventListener('change', function () {
+      app.micDragging.musicVolume = false
+      commitMic('musicVolume')
+    })
+
+    dom.micVolume.addEventListener('input', function () {
+      app.micDragging.volume = true
+      app.pendingMic.volume = null
+      micDragInputAt = Date.now()
+      dom.micVolumeVal.textContent = dom.micVolume.value
+    })
+    dom.micVolume.addEventListener('change', function () {
+      app.micDragging.volume = false
+      commitMic('volume')
+    })
+
+    dom.micMute.addEventListener('click', function () {
+      app.mic.muted = !app.mic.muted
+      renderMicControls()
+      control('micMute', app.mic.muted)
+    })
+
     dom.seekInput.addEventListener('input', function () {
       app.seekDragging = true
       var duration = getState().duration || 0
@@ -855,20 +1546,48 @@
       app.volumeDragging = true
       // 拖动期间以手指位置为准，丢弃尚未落地的主机回包
       app.pendingVolume = null
+      volumeDragInputAt = Date.now()
       dom.volumeVal.textContent = dom.volumeInput.value
     })
     dom.volumeInput.addEventListener('change', function () {
       app.volumeDragging = false
-      var target = Number(dom.volumeInput.value)
-      var state = getState()
-      app.pendingVolume = {
-        target: target,
-        at: Date.now(),
-        baseRev: typeof state.revision === 'number' ? state.revision : 0,
-      }
-      dom.volumeVal.textContent = String(target)
-      control('volume', target / 100)
+      commitVolume(Number(dom.volumeInput.value))
     })
+
+    // range 拖回原位等场景浏览器不触发 change，抬起后兜底结束「拖动中」并补发漏掉的目标值
+    var settleSliderDrag = function () {
+      setTimeout(function () {
+        var now = Date.now()
+        if (app.volumeDragging && now - volumeDragInputAt >= 60) {
+          app.volumeDragging = false
+          var target = Number(dom.volumeInput.value)
+          var state = getState()
+          var expected = app.pendingVolume ? app.pendingVolume.target : (state.mute ? 0 : (state.volume || 0))
+          if (target !== expected) commitVolume(target)
+          renderNowPlaying()
+        }
+        if (app.micDragging.musicVolume && now - micDragInputAt >= 60) {
+          app.micDragging.musicVolume = false
+          var musicTarget = Number(dom.musicVolume.value)
+          var hostMusic = Math.round(Math.min(1, Math.max(0, Number(app.mic.musicVolume) || 0)) * 100)
+          var expectedMusic = app.pendingMic.musicVolume ? app.pendingMic.musicVolume.target : hostMusic
+          if (musicTarget !== expectedMusic) commitMic('musicVolume')
+          renderMicControls()
+        }
+        if (app.micDragging.volume && now - micDragInputAt >= 60) {
+          app.micDragging.volume = false
+          var micTarget = Number(dom.micVolume.value)
+          var hostMic = Math.round(Math.min(1, Math.max(0, Number(app.mic.volume) || 0)) * 100)
+          var expectedMic = app.pendingMic.volume ? app.pendingMic.volume.target : hostMic
+          if (micTarget !== expectedMic) commitMic('volume')
+          renderMicControls()
+        }
+      }, 80)
+    }
+    window.addEventListener('pointerup', settleSliderDrag)
+    window.addEventListener('pointercancel', settleSliderDrag)
+    window.addEventListener('touchend', settleSliderDrag)
+    window.addEventListener('mouseup', settleSliderDrag)
 
     document.addEventListener('visibilitychange', function () {
       if (!document.hidden && app.token) refreshSession()
@@ -878,6 +1597,7 @@
   function init() {
     cacheDom()
     loadFavorites()
+    buildAzBar()
     bindEvents()
     renderFavorites()
     setTab('search')
@@ -886,26 +1606,10 @@
     var savedToken = localStorage.getItem(TOKEN_KEY)
     if (savedToken) {
       app.token = savedToken
-      loadSession().catch(function () {
-        app.token = ''
-        localStorage.removeItem(TOKEN_KEY)
-        // token 失效（例如电脑重启过）时，用本地记住的昵称静默重新进入
-        if (app.nickname && !app.rejoining) {
-          app.rejoining = true
-          join({ nickname: app.nickname, silent: true }).finally(function () {
-            app.rejoining = false
-          })
-        } else if (!app.nickname) {
-          showJoin('请输入昵称进入点歌')
-        }
-      })
-    } else if (app.nickname) {
-      app.rejoining = true
-      join({ nickname: app.nickname, silent: true }).finally(function () {
-        app.rejoining = false
-      })
+      loadSession().catch(handleSessionLoadError)
     } else {
-      showJoin('')
+      // 固定网址（如 http://192.168.x.x:23333/ktv/）直接进入：没有 token 也自动加入
+      ensureJoined().catch(function () {})
     }
   }
 

@@ -91,6 +91,14 @@ export const createWindow = () => {
   const ses = session.fromPartition('persist:win-main')
   const proxy = getProxy()
   setSesProxy(ses, proxy?.host, proxy?.port)
+  // K歌演唱需要访问麦克风：显式放行主窗口的媒体权限，其余权限维持默认放行
+  ses.setPermissionRequestHandler((webContents, permission, callback) => {
+    callback(permission == 'media' ? webContents === browserWindow?.webContents : true)
+  })
+  ses.setPermissionCheckHandler((webContents, permission) => {
+    if (permission == 'media') return webContents === browserWindow?.webContents
+    return true
+  })
 
   /**
    * Initial window options

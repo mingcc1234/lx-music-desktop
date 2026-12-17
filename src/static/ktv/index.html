@@ -6,6 +6,7 @@
     <meta name="theme-color" content="#08090f" />
     <meta name="color-scheme" content="dark" />
     <title>家庭K歌 · 手机点歌</title>
+    <link rel="icon" href="data:," />
     <link rel="stylesheet" href="./style.css" />
   </head>
   <body>
@@ -68,13 +69,15 @@
         </div>
       </section>
 
-      <nav class="tabs" role="tablist" aria-label="点歌、队列、已唱与收藏">
+      <nav class="tabs" role="tablist" aria-label="点歌、热门、队列、已唱与收藏">
         <button id="tab-search" class="tab is-active" type="button" role="tab" data-tab="search">点歌</button>
+        <button id="tab-hot" class="tab" type="button" role="tab" data-tab="hot">热门</button>
         <button id="tab-queue" class="tab" type="button" role="tab" data-tab="queue">
           已点<em class="tab__badge" id="queue-badge">0</em>
         </button>
         <button id="tab-history" class="tab" type="button" role="tab" data-tab="history">已唱</button>
         <button id="tab-fav" class="tab" type="button" role="tab" data-tab="favorite">收藏</button>
+        <button id="tab-record" class="tab" type="button" role="tab" data-tab="record">录音</button>
       </nav>
 
       <section id="panel-search" class="panel" role="tabpanel" aria-label="点歌">
@@ -102,6 +105,15 @@
           <button type="button" class="chip chip--quick" data-keyword="儿歌">儿歌</button>
         </div>
 
+        <div class="az" id="az-bar" aria-label="按歌名首字母找歌"></div>
+        <div class="tagfilter" id="char-filter" aria-label="按歌名字数筛选">
+          <button type="button" class="chip chip--filter is-active" data-chars="0">全部字数</button>
+          <button type="button" class="chip chip--filter" data-chars="2">2 字</button>
+          <button type="button" class="chip chip--filter" data-chars="3">3 字</button>
+          <button type="button" class="chip chip--filter" data-chars="4">4 字</button>
+          <button type="button" class="chip chip--filter" data-chars="5">5 字以上</button>
+        </div>
+
         <p class="list-hint" id="search-status">输入歌名或歌手，找到喜欢的就点一首</p>
         <div id="search-intro" class="empty">
           <span class="empty__icon" aria-hidden="true">
@@ -113,6 +125,15 @@
           <p class="empty__text">点歌台已准备好<br />搜索歌名或歌手，或点上面的热门标签</p>
         </div>
         <div id="results" class="list"></div>
+      </section>
+
+      <section id="panel-hot" class="panel" role="tabpanel" aria-label="热门榜" hidden>
+        <div class="list-head">
+          <span class="list-head__title">热门榜</span>
+          <span class="list-head__count" id="hot-count">各平台热歌</span>
+        </div>
+        <p class="list-hint" id="hot-status">各平台热歌榜前排，点右侧「点歌」</p>
+        <div id="hot" class="list"></div>
       </section>
 
       <section id="panel-queue" class="panel" role="tabpanel" aria-label="已点队列" hidden>
@@ -140,6 +161,16 @@
         </div>
         <p class="list-hint">搜索时点歌曲右边的星标即可收藏，一键就能点歌。</p>
         <div id="favorites" class="list"></div>
+      </section>
+
+      <section id="panel-record" class="panel" role="tabpanel" aria-label="我的录音" hidden>
+        <div class="list-head">
+          <span class="list-head__title">我的录音</span>
+          <span class="list-head__count" id="record-count">0 首</span>
+          <button id="btn-record" class="chip chip--record" type="button">开始录音</button>
+        </div>
+        <p class="list-hint">录音只存在电脑上，最多保留最近 500MB；唱完可在这里回放、导出到电脑「下载」目录，或删掉。</p>
+        <div id="recordings" class="list"></div>
       </section>
     </section>
 
@@ -200,6 +231,94 @@
         </svg>
         <input id="volume-input" class="range" type="range" min="0" max="100" step="1" aria-label="音量" />
         <span class="volume__val" id="volume-val">100</span>
+      </div>
+
+      <div class="lyric-ctrl">
+        <div class="lyric-ctrl__row">
+          <span class="lyric-ctrl__label">歌词字号</span>
+          <div class="stepper">
+            <button class="stepper__btn" type="button" data-lyric="font-down" aria-label="歌词字号减小">A-</button>
+            <span class="stepper__val" id="lyric-font-val">标准</span>
+            <button class="stepper__btn" type="button" data-lyric="font-up" aria-label="歌词字号增大">A+</button>
+          </div>
+        </div>
+        <div class="lyric-ctrl__row">
+          <span class="lyric-ctrl__label">歌词偏移</span>
+          <div class="stepper">
+            <button class="stepper__btn" type="button" data-lyric="offset-down" aria-label="歌词偏移减小">-0.5s</button>
+            <span class="stepper__val" id="lyric-offset-val">0s</span>
+            <button class="stepper__btn" type="button" data-lyric="offset-up" aria-label="歌词偏移增大">+0.5s</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="vocal-ctrl">
+        <div class="vocal-ctrl__row">
+          <span class="vocal-ctrl__label">演唱声态</span>
+          <div class="seg" id="vocal-seg">
+            <button class="seg__btn is-active" type="button" data-vocal="original">原唱</button>
+            <button class="seg__btn" type="button" data-vocal="cut">伴唱</button>
+            <button class="seg__btn" type="button" data-vocal="guide">导唱</button>
+          </div>
+        </div>
+        <div class="vocal-ctrl__row" id="guide-row" hidden>
+          <span class="vocal-ctrl__label">导唱原音</span>
+          <div class="stepper">
+            <button class="stepper__btn" type="button" data-guide="down" aria-label="导唱原音减小">-</button>
+            <span class="stepper__val" id="guide-val">30%</span>
+            <button class="stepper__btn" type="button" data-guide="up" aria-label="导唱原音增大">+</button>
+          </div>
+        </div>
+        <p class="vocal-ctrl__hint">伴唱为实时去除人声，效果因歌曲而异；导唱会保留少量原唱带你跟唱。</p>
+      </div>
+
+      <div class="pitch-ctrl">
+        <div class="pitch-ctrl__row">
+          <span class="vocal-ctrl__label">升降调</span>
+          <div class="stepper">
+            <button class="stepper__btn" type="button" data-pitch="down" aria-label="降调">-</button>
+            <span class="stepper__val" id="pitch-val">原调</span>
+            <button class="stepper__btn" type="button" data-pitch="up" aria-label="升调">+</button>
+          </div>
+        </div>
+        <p class="vocal-ctrl__hint">范围 -6 ~ +6 半音，切换歌曲保持当前调。</p>
+      </div>
+
+      <div class="mic-ctrl">
+        <div class="mic-ctrl__row">
+          <span class="vocal-ctrl__label">伴奏音量</span>
+          <input id="music-volume" class="range" type="range" min="0" max="100" step="1" aria-label="伴奏音量" />
+          <span class="volume__val" id="music-volume-val">100</span>
+        </div>
+        <div class="mic-ctrl__row">
+          <span class="vocal-ctrl__label">人声音量</span>
+          <input id="mic-volume" class="range" type="range" min="0" max="100" step="1" aria-label="人声音量" />
+          <span class="volume__val" id="mic-volume-val">100</span>
+        </div>
+        <div class="mic-ctrl__row">
+          <span class="vocal-ctrl__label">麦克风</span>
+          <button id="mic-mute" class="mic-ctrl__mute" type="button" aria-pressed="false">静音</button>
+        </div>
+        <div class="mic-ctrl__col">
+          <span class="vocal-ctrl__label">混响</span>
+          <div class="seg seg--fill" id="reverb-seg">
+            <button class="seg__btn" type="button" data-reverb="off">关闭</button>
+            <button class="seg__btn" type="button" data-reverb="bright">明亮</button>
+            <button class="seg__btn" type="button" data-reverb="warm">温暖</button>
+            <button class="seg__btn" type="button" data-reverb="hall">空旷</button>
+          </div>
+        </div>
+        <p class="vocal-ctrl__hint">伴奏 / 人声可分别调节；「静音」只关麦克风，不影响音乐；混响只作用于麦克风。</p>
+      </div>
+
+      <div class="effect-ctrl">
+        <span class="vocal-ctrl__label">气氛音效</span>
+        <div class="seg seg--fill" id="effect-seg">
+          <button class="seg__btn" type="button" data-effect="applause">掌声</button>
+          <button class="seg__btn" type="button" data-effect="cheer">喝彩</button>
+          <button class="seg__btn" type="button" data-effect="boo">嘘声</button>
+        </div>
+        <p class="vocal-ctrl__hint">在电脑上即时播放，全家都能听到；1 秒内最多触发一次。</p>
       </div>
     </section>
 

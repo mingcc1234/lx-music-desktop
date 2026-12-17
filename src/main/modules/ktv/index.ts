@@ -1,9 +1,10 @@
 import { mainHandle, mainOn } from '@common/mainIpc'
 import { KTV_RENDERER_EVENT_NAME } from '@common/ipcNames'
 import { handleResponse } from './bridge'
-import { startServer, stopServer, getStatus } from './server'
+import { startServer, stopServer, getStatus, sendSpectrum, sendPitch } from './server'
 import { diagnose } from './diagnose'
 import * as session from './session'
+import * as recordings from './recordings'
 
 let isRegistered = false
 
@@ -31,8 +32,39 @@ export default () => {
         return session.clearQueue()
       case 'queueAdd':
         return session.addToQueue(params.data.musicInfo, params.data.requestedBy ?? '电脑端')
+      case 'queueReplace':
+        return session.replaceOldestAndAdd(params.data.musicInfo, params.data.requestedBy ?? '电脑端')
       case 'control':
         return session.control(params.data.action, params.data.value)
+      case 'effect':
+        return session.playEffect(params.data.kind)
+      case 'spectrum':
+        sendSpectrum(params.data.data)
+        return { ok: true }
+      case 'pitch':
+        sendPitch(params.data.freq, params.data.rms)
+        return { ok: true }
+      case 'setPlaybackOwner':
+        return session.setPlaybackOwner(params.data.owner)
+      case 'recording':
+        return session.setRecording(params.data.start)
+      case 'recordingSave': {
+        const saved = await recordings.add(
+          { musicInfo: params.data.musicInfo, duration: params.data.duration },
+          Buffer.from(params.data.buffer),
+        )
+        return saved ? { ok: true, message: '录音已保存', data: saved } : { ok: false, message: '录音保存失败' }
+      }
+      case 'recordings':
+        return { ok: true, data: await recordings.list() }
+      case 'recordingRemove':
+        return recordings.remove(params.data.id)
+      case 'recordingExport':
+        return recordings.exportOne(params.data.id)
+      case 'score':
+        return session.applyScore(params.data)
+      case 'scoreReset':
+        return session.clearScore()
     }
   })
 

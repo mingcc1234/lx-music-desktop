@@ -702,6 +702,31 @@ declare global {
       'ktv.requireInvite': boolean
 
       /**
+       * K歌服务的对外地址（公网域名/反向代理前缀，如 https://ktv.example.com），留空则使用局域网 IP
+       */
+      'ktv.publicHost': string
+
+      /**
+       * 每人最多可点歌数，0 表示不限制（默认关闭）
+       */
+      'ktv.maxPerMember': number
+
+      /**
+       * 是否在大屏显示前奏倒计时（3-2-1 准备提示）
+       */
+      'ktv.countdown': boolean
+
+      /**
+       * K歌麦克风（输入设备）ID，留空使用系统默认输入设备
+       */
+      'ktv.micDeviceId': string
+
+      /**
+       * 是否开启 K歌娱乐评分（非专业评判，默认关闭）
+       */
+      'ktv.scoring': boolean
+
+      /**
        * 是否在离开搜索界面时自动清空搜索框
        */
       'odc.isAutoClearSearchInput': boolean

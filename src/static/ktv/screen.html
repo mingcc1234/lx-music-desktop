@@ -2,14 +2,35 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="theme-color" content="#08090f" />
     <meta name="color-scheme" content="dark" />
     <title>家庭K歌 · 电视大屏</title>
+    <link rel="icon" href="data:," />
     <link rel="stylesheet" href="./screen.css" />
+    <style>
+      .stage__sound {
+        margin-left: 10px;
+        padding: 6px 12px;
+        border-radius: 999px;
+        border: 1px solid rgba(255, 255, 255, 0.22);
+        background: rgba(255, 255, 255, 0.06);
+        color: #cfd6ea;
+        font-size: 13px;
+        line-height: 1.2;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .stage__sound.is-on {
+        border-color: #ffd25a;
+        color: #ffd25a;
+        background: rgba(255, 210, 90, 0.12);
+      }
+    </style>
   </head>
   <body>
     <section class="stage" id="stage">
+      <div class="spectrum" id="spectrum" aria-hidden="true"></div>
       <header class="stage__top">
         <div class="stage__brand">
           <span class="stage__logo" aria-hidden="true">♪</span>
@@ -19,6 +40,8 @@
           <span class="stage__dot" aria-hidden="true"></span>
           <span id="host-name">家庭K歌</span>
         </div>
+        <button class="stage__sound" id="sound-toggle" type="button" hidden>本屏出声</button>
+        <span class="stage__rec" id="rec-indicator" hidden>● 录音中</span>
         <div class="stage__clock" id="clock">--:--</div>
       </header>
 
@@ -33,6 +56,10 @@
           <p class="now__meta" id="now-meta">手机扫码，点一首歌热热场子</p>
           <div class="now__bar"><i id="now-progress"></i></div>
           <div class="now__time"><span id="now-cur">00:00</span><span id="now-dur">00:00</span></div>
+          <div class="pitch" id="pitch" hidden>
+            <span class="pitch__label">实时音高</span>
+            <div class="pitch__track"><i class="pitch__dot" id="pitch-dot"></i></div>
+          </div>
         </aside>
 
         <section class="lyrics" id="lyrics-wrap" aria-live="polite">
@@ -55,18 +82,31 @@
       </main>
 
       <footer class="stage__foot">
-        <span>手机和电脑连同一个 Wi-Fi · 打开点歌页就能点歌</span>
+        <span>手机和电脑连同一个 Wi-Fi · 打开点歌页就能点歌 · 遥控器/键盘：空格 播放/暂停 · ←/→ 重唱/切歌 · ↑/↓ 切伴奏 · 数字 1/2/3 选声态 · [ ] 歌词字号 · , . 歌词偏移（R 归零） · F 全屏</span>
       </footer>
-    </section>
 
-    <section class="qr-overlay" id="qr-overlay" hidden>
-      <div class="qr-card">
-        <p class="qr-card__title">扫码点歌</p>
-        <img class="qr-card__img" id="qr-img" alt="点歌二维码" />
-        <p class="qr-card__url" id="qr-url"></p>
-        <p class="qr-card__tip">打开手机相机扫一扫 · 输入昵称即可点歌</p>
+      <div class="scorecard" id="scorecard" hidden>
+        <p class="scorecard__label">本首娱乐评分</p>
+        <div class="scorecard__num" id="scorecard-num">0</div>
+        <p class="scorecard__sub" id="scorecard-sub"></p>
+        <p class="scorecard__tip">音准稳定度 + 演唱活跃度合成 · 仅供娱乐，非专业评判</p>
+      </div>
+
+      <div class="countdown" id="countdown" hidden>
+        <p class="countdown__label">前奏</p>
+        <div class="countdown__num" id="countdown-num">3</div>
+        <p class="countdown__hint">准备好了吗</p>
       </div>
     </section>
+
+    <aside class="qr-dock" id="qr-dock">
+      <p class="qr-dock__title">扫码点歌</p>
+      <img class="qr-dock__img" id="qr-img" alt="点歌二维码" />
+      <p class="qr-dock__url" id="qr-url"></p>
+      <p class="qr-dock__tip">手机相机扫一扫 · 或直接打开固定网址就能点歌</p>
+    </aside>
+
+    <div class="toast" id="toast" hidden></div>
 
     <script src="./screen.js"></script>
   </body>

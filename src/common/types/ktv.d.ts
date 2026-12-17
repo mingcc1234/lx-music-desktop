@@ -5,6 +5,8 @@ declare namespace LX {
       musicInfo: LX.Music.MusicInfo
       requestedBy: string
       createdAt: number
+      // 预取播放地址失败时标记，开唱前会被自动跳过
+      unavailable?: boolean
     }
 
     type HistoryReason = 'ended' | 'skipped'
@@ -32,6 +34,25 @@ declare namespace LX {
       mute: boolean
     }
 
+    interface LyricSettings {
+      // 字号档位：0 偏小 / 1 标准 / 2 偏大
+      font: number
+      // 歌词偏移（秒）：-2 ~ 2，正数表示歌词提前
+      offset: number
+    }
+
+    // 演唱声态：原唱 / 伴唱（L1 去人声）/ 导唱（伴唱 + 弱原唱）
+    type VocalMode = 'original' | 'cut' | 'guide'
+
+    // 麦克风混响预设：关闭 / 明亮 / 温暖 / 空旷
+    type ReverbPreset = 'off' | 'bright' | 'warm' | 'hall'
+
+    // 气氛音效：掌声 / 喝彩 / 嘘声
+    type EffectKind = 'applause' | 'cheer' | 'boo'
+
+    // 发声方：桌面端播放器（默认）/ 浏览器端 &lt;audio&gt;
+    type PlaybackOwner = 'desktop' | 'browser'
+
     interface SessionSnapshot {
       sessionId: string
       hostName: string
@@ -40,6 +61,49 @@ declare namespace LX {
       history: HistoryItem[]
       guests: string[]
       state: PlaybackState
+      lyric: LyricSettings
+      countdown: boolean
+      vocalMode: VocalMode
+      // 导唱模式下原唱残留占比：0 / 0.15 / 0.3 / 0.5
+      guideLevel: number
+      // 升降调（半音）：-6 ~ 6，0 为原调
+      pitch: number
+      // 麦克风音量（0~1）与静音
+      micVolume: number
+      micMuted: boolean
+      // 伴奏音量（0~1，独立于全局 player.volume）
+      musicVolume: number
+      // 麦克风混响预设
+      reverb: ReverbPreset
+      // 发声方（模式 A 桌面 / 模式 B 浏览器）
+      playbackOwner: PlaybackOwner
+      // 模式 B 下当前歌曲的浏览器播放地址（相对路径，无则为空）
+      playUrl: string
+      // 是否正在录音
+      recording: boolean
+      // 最近一次演唱的娱乐评分（无则 null）
+      lastScore: ScoreResult | null
+    }
+
+    // 录音条目
+    interface RecordingItem {
+      id: string
+      musicInfo: LX.Music.MusicInfo
+      size: number
+      duration: number
+      createdAt: number
+      url: string
+    }
+
+    // 娱乐评分（音准 + 节奏合成的 0~100 分，明示非专业）
+    interface ScoreResult {
+      queueId: string
+      musicInfo: LX.Music.MusicInfo
+      score: number
+      pitchScore: number
+      rhythmScore: number
+      hitRate: number
+      at: number
     }
 
     interface Status {
@@ -50,6 +114,7 @@ declare namespace LX {
       address: string[]
       hostName: string
       url: string
+      fixedUrl: string
       screenUrl: string
       qr: string
       ticketExpireAt: number
@@ -100,7 +165,19 @@ declare namespace LX {
     | Action<'queueTop', QueueAction>
     | Action<'queueClear'>
     | Action<'queueAdd', { musicInfo: LX.Music.MusicInfo, requestedBy?: string }>
+    | Action<'queueReplace', { musicInfo: LX.Music.MusicInfo, requestedBy?: string }>
     | Action<'control', ControlAction>
+    | Action<'effect', { kind: EffectKind }>
+    | Action<'spectrum', { data: number[] }>
+    | Action<'pitch', { freq: number, rms: number }>
+    | Action<'setPlaybackOwner', { owner: PlaybackOwner }>
+    | Action<'recording', { start: boolean }>
+    | Action<'recordingSave', { musicInfo: LX.Music.MusicInfo, duration: number, buffer: ArrayBuffer }>
+    | Action<'recordings'>
+    | Action<'recordingRemove', { id: string }>
+    | Action<'recordingExport', { id: string }>
+    | Action<'score', { score: number, pitchScore: number, rhythmScore: number, hitRate: number }>
+    | Action<'scoreReset'>
 
     interface LyricWord {
       // 相对整首歌的毫秒时间
@@ -129,9 +206,21 @@ declare namespace LX {
       tlyric?: string | null
     }
 
+    interface IndexedSong {
+      musicInfo: LX.Music.MusicInfo
+      initial: string
+      charCount: number
+    }
+
+    interface SongIndexResult {
+      items: IndexedSong[]
+      total: number
+      counts: Record<string, number>
+    }
+
     interface BridgeRequest {
       id: string
-      method: 'ping' | 'search' | 'play' | 'stop' | 'lyric'
+      method: 'ping' | 'search' | 'play' | 'stop' | 'lyric' | 'precheck' | 'hot' | 'effect' | 'getUrl' | 'recordStart' | 'recordStop' | 'scoreSnapshot'
       params?: any
     }
 

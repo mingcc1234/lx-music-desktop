@@ -2,7 +2,8 @@ import { randomBytes } from 'node:crypto'
 
 const TICKET_TTL = 10 * 60 * 1000
 const RATE_LIMIT_WINDOW = 60 * 1000
-const RATE_LIMIT_MAX = 30
+// 仅对写操作（POST 等）计数，只读请求不占用配额，故可将额度放宽
+const RATE_LIMIT_MAX = 120
 
 interface TokenInfo {
   nickname: string
@@ -46,18 +47,36 @@ export const verifyTicket = (value: unknown): boolean => {
   return typeof value == 'string' && value.length > 0 && value == ticket && Date.now() < ticketExpireAt
 }
 
+// 设备 token 上限：够一大家子用，超限时淘汰最久未刷新的设备
+const MAX_TOKENS = 200
+
 /**
- * 用票据换取设备 token，并绑定昵称
+ * 用票据换取设备 token，并绑定昵称。
+ * 同一昵称复用既有 token：设备刷新页面、重连、重进都不会堆积新 token，
+ * 也不会把别家设备挤下线（这样固定网址可以长期直接访问）。
  */
 export const createToken = (nickname: string): string => {
+  for (const [token, info] of tokens) {
+    if (info.nickname == nickname) {
+      info.createdAt = Date.now()
+      return token
+    }
+  }
   const token = randomHex()
   tokens.set(token, {
     nickname,
     createdAt: Date.now(),
   })
-  if (tokens.size > 50) {
-    const oldest = tokens.keys().next().value
-    if (oldest != null) tokens.delete(oldest)
+  if (tokens.size > MAX_TOKENS) {
+    let oldestKey: string | null = null
+    let oldestAt = Infinity
+    for (const [key, info] of tokens) {
+      if (info.createdAt < oldestAt) {
+        oldestAt = info.createdAt
+        oldestKey = key
+      }
+    }
+    if (oldestKey) tokens.delete(oldestKey)
   }
   return token
 }
@@ -76,9 +95,12 @@ export const getNickname = (token: unknown): string | null => {
 }
 
 /**
- * 简单的 IP 限流，防止弱网重试或异常设备刷接口
+ * 简单的 IP 限流，防止弱网重试或异常设备刷接口。
+ * 只对写操作（isWrite=true）计数：只读的会话/选歌/歌词等请求直接放行，
+ * 避免家人正常浏览也会触发限流。
  */
-export const checkRateLimit = (ip: string): boolean => {
+export const checkRateLimit = (ip: string, isWrite = false): boolean => {
+  if (!isWrite) return true
   const now = Date.now()
   const info = requestIps.get(ip)
   if (!info || now > info.resetAt) {

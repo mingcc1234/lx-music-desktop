@@ -9,11 +9,156 @@ const NEXT_COOLDOWN = 2000
 const CLEAR_COOLDOWN = 2000
 const REPLAY_COOLDOWN = 1000
 const MAX_HISTORY = 20
+// 歌词字号档位数量与偏移步长（秒）
+const LYRIC_FONT_LEVELS = 3
+const LYRIC_OFFSET_STEP = 0.5
+// 导唱时原唱残留占比可选档位
+const GUIDE_LEVELS = [0, 0.15, 0.3, 0.5]
+// 升降调范围（半音）
+const PITCH_MIN = -6
+const PITCH_MAX = 6
 
 let queue: LX.Ktv.QueueItem[] = []
 let nowPlaying: LX.Ktv.QueueItem | null = null
 let history: LX.Ktv.HistoryItem[] = []
 let guests = new Set<string>()
+let lyric: LX.Ktv.LyricSettings = { font: 1, offset: 0 }
+let vocalMode: LX.Ktv.VocalMode = 'original'
+let guideLevel = 0.3
+// 升降调（半音），0 为原调
+let pitch = 0
+// 麦克风音量/静音与伴奏音量（K歌独立于全局设置，退出时还原）
+let micVolume = 1
+let micMuted = false
+let musicVolume = 1
+// 麦克风混响预设
+let reverb: LX.Ktv.ReverbPreset = 'off'
+// 气氛音效限频
+const EFFECT_COOLDOWN = 1000
+let lastEffectAt = 0
+// 发声方（模式 A 桌面 / 模式 B 浏览器）
+let playbackOwner: LX.Ktv.PlaybackOwner = 'desktop'
+// 浏览器端当前播放地址（模式 B）
+let playUrl = ''
+// 模式 B：由大屏浏览器 <audio> 播放并上报的进度/状态
+let browserState: { status: 'playing' | 'paused' | 'stoped', progress: number, duration: number } = {
+  status: 'stoped',
+  progress: 0,
+  duration: 0,
+}
+// 是否正在录音
+let recording = false
+// 最近一次演唱评分
+let lastScore: LX.Ktv.ScoreResult | null = null
+
+// 气氛音效：主机侧独立播放，1 秒内只允许一次
+export const playEffect = (kind: LX.Ktv.EffectKind): { ok: boolean, message: string } => {
+  if (kind != 'applause' && kind != 'cheer' && kind != 'boo') return { ok: false, message: '音效类型无效' }
+  const now = Date.now()
+  if (now - lastEffectAt < EFFECT_COOLDOWN) return { ok: false, message: '音效响应中，稍等一下' }
+  lastEffectAt = now
+  void request('effect', { kind }).catch(() => {})
+  return { ok: true, message: 'ok' }
+}
+
+export const setPlaybackOwner = (owner: LX.Ktv.PlaybackOwner): { ok: boolean, message: string } => {
+  if (owner != 'desktop' && owner != 'browser') return { ok: false, message: '发声模式无效' }
+  if (owner == playbackOwner) return { ok: true, message: 'ok' }
+  playbackOwner = owner
+  playUrl = owner == 'browser' ? getPlayUrl() : ''
+  if (owner == 'browser') {
+    // 模式 B：接手主机当前的播放进度，主机停止发声，交给浏览器 <audio>
+    const host = global.lx.player_status
+    browserState = {
+      status: host.status == 'playing' ? 'playing' : host.status == 'paused' ? 'paused' : 'stoped',
+      progress: host.progress || 0,
+      duration: host.duration || parseInterval(nowPlaying?.musicInfo.interval),
+    }
+    void request('stop').catch(() => {})
+  } else {
+    // 切回模式 A：从浏览器当前进度继续交给主机播放器
+    const progress = browserState.progress
+    browserState = { status: 'stoped', progress: 0, duration: 0 }
+    if (nowPlaying) {
+      void request('play', { musicInfo: nowPlaying.musicInfo, queueId: nowPlaying.queueId }).then(() => {
+        if (progress > 1) setTimeout(() => { sendControl('seek', progress) }, 500)
+      }).catch(() => {})
+    }
+  }
+  stateRevision++
+  scheduleUpdate()
+  return { ok: true, message: 'ok' }
+}
+
+const getPlayUrl = () => (nowPlaying ? `/ktv/audio/${encodeURIComponent(nowPlaying.queueId)}` : '')
+
+// 取歌曲封面：不同音源字段位置不同（在线歌曲在 meta.picUrl）
+const getCoverUrl = (musicInfo: LX.Music.MusicInfo) => {
+  const info = musicInfo as unknown as { picUrl?: string, meta?: { picUrl?: string } }
+  return info.picUrl || info.meta?.picUrl || ''
+}
+
+// 把「03:55」格式的时长解析成秒
+const parseInterval = (interval?: string | null) => {
+  if (!interval) return 0
+  const parts = String(interval).split(':').map(Number)
+  if (parts.some(Number.isNaN)) return 0
+  return parts.reduce((total, part) => total * 60 + part, 0)
+}
+
+export const isBrowserOwner = () => playbackOwner == 'browser'
+
+export const getRecordingState = () => recording
+export const setRecordingState = (value: boolean) => {
+  recording = value
+  scheduleUpdate()
+}
+
+// 录音开关：仅桌面发声模式可录
+export const setRecording = (start: boolean): { ok: boolean, message: string } => {
+  if (start && playbackOwner != 'desktop') return { ok: false, message: '浏览器发声模式下不支持录音' }
+  if (start == recording) return { ok: true, message: 'ok' }
+  recording = start
+  scheduleUpdate()
+  if (start) {
+    if (nowPlaying) void request('recordStart', { musicInfo: nowPlaying.musicInfo }).catch(() => {})
+  } else {
+    void request('recordStop').catch(() => {})
+  }
+  return { ok: true, message: 'ok' }
+}
+
+// 演唱评分：由渲染进程在歌曲结束后上报，主进程补全歌曲信息
+export const applyScore = (input: { score: number, pitchScore: number, rhythmScore: number, hitRate: number }): { ok: boolean, message: string } => {
+  if (!nowPlaying) return { ok: false, message: '当前没有正在演唱的歌曲' }
+  lastScore = {
+    queueId: nowPlaying.queueId,
+    musicInfo: nowPlaying.musicInfo,
+    score: Math.max(0, Math.min(100, Math.round(Number(input.score) || 0))),
+    pitchScore: Math.max(0, Math.min(100, Math.round(Number(input.pitchScore) || 0))),
+    rhythmScore: Math.max(0, Math.min(100, Math.round(Number(input.rhythmScore) || 0))),
+    hitRate: Math.max(0, Math.min(1, Number(input.hitRate) || 0)),
+    at: Date.now(),
+  }
+  scheduleUpdate()
+  return { ok: true, message: 'ok' }
+}
+
+export const clearScore = () => {
+  lastScore = null
+  scheduleUpdate()
+  return { ok: true, message: 'ok' }
+}
+
+// 模式 B 下需要主机播放器让出当前歌曲的原始地址，供反向代理使用
+export const getNowPlayingMusicInfo = () => nowPlaying?.musicInfo ?? null
+export const getPlayUrlValue = () => playUrl
+export const refreshPlayUrl = () => {
+  playUrl = getPlayUrl()
+  scheduleUpdate()
+  return playUrl
+}
+
 const dispatchState = { busy: false }
 let lastNextAt = 0
 let lastClearAt = 0
@@ -39,6 +184,25 @@ const createQueueId = () => `q_${Date.now().toString(36)}_${randomBytes(3).toStr
 
 const getState = (): LX.Ktv.PlaybackState => {
   const status = global.lx.player_status
+  if (playbackOwner == 'browser') {
+    // 模式 B：状态与进度来自大屏浏览器上报；媒体信息取当前演唱歌曲
+    return {
+      status: browserState.status,
+      progress: browserState.progress,
+      duration: browserState.duration,
+      revision: stateRevision,
+      media: nowPlaying
+        ? {
+            name: nowPlaying.musicInfo.name,
+            singer: nowPlaying.musicInfo.singer,
+            picUrl: getCoverUrl(nowPlaying.musicInfo),
+            queueId: nowPlaying.queueId,
+          }
+        : null,
+      volume: status.volume,
+      mute: status.mute,
+    }
+  }
   return {
     status: status.status,
     progress: status.progress,
@@ -65,6 +229,19 @@ export const getSnapshot = (): LX.Ktv.SessionSnapshot => ({
   history: history.map(item => ({ ...item })),
   guests: [...guests],
   state: getState(),
+  lyric: { ...lyric },
+  countdown: global.lx.appSetting['ktv.countdown'] !== false,
+  vocalMode,
+  guideLevel,
+  pitch,
+  micVolume,
+  micMuted,
+  musicVolume,
+  reverb,
+  playbackOwner,
+  playUrl: playbackOwner == 'browser' ? getPlayUrl() : '',
+  recording,
+  lastScore,
 })
 
 // 按 queueId 找歌：优先当前演唱，其次队列；不传 queueId 时返回当前演唱
@@ -116,11 +293,47 @@ const findSameMusic = (musicInfo: LX.Music.MusicInfo) => {
   return queue.find(item => item.musicInfo.id == musicInfo.id) ?? null
 }
 
+// 每人最多可点歌数，0 表示不限制（默认关闭）
+const getMemberLimit = () => {
+  const value = Number(global.lx.appSetting['ktv.maxPerMember'])
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0
+}
+
+const isRequestedBy = (item: LX.Ktv.QueueItem, nickname: string) => item.requestedBy.split('、').includes(nickname)
+
+// 统计某个昵称在「正在演唱 + 队列」里占用的歌曲数
+const countMemberSongs = (nickname: string) => {
+  let count = 0
+  if (nowPlaying && isRequestedBy(nowPlaying, nickname)) count++
+  for (const item of queue) {
+    if (isRequestedBy(item, nickname)) count++
+  }
+  return count
+}
+
 export interface QueueAddResult {
   ok: boolean
   duplicated: boolean
   message: string
   queueId?: string
+  code?: 'limit'
+  limit?: number
+}
+
+// 入队后异步预取播放地址，失败则标记为不可用；开唱前会自动跳过
+const precheckItem = async (item: LX.Ktv.QueueItem) => {
+  let available = true
+  try {
+    const result = await request<{ available: boolean }>('precheck', { musicInfo: item.musicInfo }, 12000)
+    available = result?.available !== false
+  } catch {
+    // 渲染进程未就绪等异常不判定为不可用，避免误伤
+    return
+  }
+  if (!available) {
+    item.unavailable = true
+    scheduleUpdate()
+  }
 }
 
 export const addToQueue = (musicInfo: LX.Music.MusicInfo, nickname: string, top = false): QueueAddResult => {
@@ -134,6 +347,17 @@ export const addToQueue = (musicInfo: LX.Music.MusicInfo, nickname: string, top 
     return { ok: true, duplicated: true, message: '这首歌已经在队列里了', queueId: same.queueId }
   }
 
+  const limit = getMemberLimit()
+  if (limit > 0 && countMemberSongs(nickname) >= limit) {
+    return {
+      ok: false,
+      duplicated: false,
+      code: 'limit',
+      limit,
+      message: `每人最多点 ${limit} 首，先唱完或删掉自己的歌吧`,
+    }
+  }
+
   const item: LX.Ktv.QueueItem = {
     queueId: createQueueId(),
     musicInfo,
@@ -143,9 +367,22 @@ export const addToQueue = (musicInfo: LX.Music.MusicInfo, nickname: string, top 
   if (top) queue.unshift(item)
   else queue.push(item)
   scheduleUpdate()
+  void precheckItem(item)
 
   if (!nowPlaying) void dispatchNext()
   return { ok: true, duplicated: false, message: '已加入队列', queueId: item.queueId }
+}
+
+// 超限时：先删掉自己最早点的一首，再插入新歌（保持「每人最多 N 首」）
+export const replaceOldestAndAdd = (musicInfo: LX.Music.MusicInfo, nickname: string, top = false): QueueAddResult => {
+  if (!musicInfo?.id || !musicInfo.name) {
+    return { ok: false, duplicated: false, message: '歌曲信息不完整' }
+  }
+  const index = queue.findIndex(item => isRequestedBy(item, nickname))
+  if (index >= 0) {
+    queue.splice(index, 1)
+  }
+  return addToQueue(musicInfo, nickname, top)
 }
 
 export const removeFromQueue = (queueId: string, token?: string): { ok: boolean, message: string } => {
@@ -202,10 +439,19 @@ export const clearQueue = (): { ok: boolean, message: string, removed?: number }
 
 export const dispatchNext = async(): Promise<boolean> => {
   if (dispatchState.busy) return false
-  const next = queue.shift()
+  let next = queue.shift()
+  // 跳过预检不可用的歌曲，避免出现「开唱即失败」的空白等待
+  while (next?.unavailable) {
+    emitNotice(`《${next.musicInfo.name}》暂时无法播放，已跳过`)
+    next = queue.shift()
+  }
   if (!next) {
     if (nowPlaying) {
       nowPlaying = null
+      playUrl = ''
+      lastScore = null
+      browserState = { status: 'stoped', progress: 0, duration: 0 }
+      stateRevision++
       scheduleUpdate()
       void request('stop').catch(() => {})
     }
@@ -213,9 +459,20 @@ export const dispatchNext = async(): Promise<boolean> => {
   }
   dispatchState.busy = true
   nowPlaying = next
+  lastScore = null
+  playUrl = getPlayUrl()
+  if (playbackOwner == 'browser') {
+    // 模式 B：不驱动主机播放器，广播新地址让大屏浏览器自行加载播放
+    browserState = { status: 'playing', progress: 0, duration: parseInterval(next.musicInfo.interval) }
+    stateRevision++
+    scheduleUpdate()
+    dispatchState.busy = false
+    return true
+  }
   scheduleUpdate()
   try {
     await request('play', { musicInfo: next.musicInfo, queueId: next.queueId })
+    if (recording) void request('recordStart', { musicInfo: next.musicInfo }).catch(() => {})
     return true
   } catch (err: any) {
     queue.unshift(next)
@@ -229,6 +486,7 @@ export const dispatchNext = async(): Promise<boolean> => {
 }
 
 export const handleEnded = () => {
+  if (recording) void request('recordStop').catch(() => {})
   if (!nowPlaying) return
   archiveNowPlaying('ended')
   void dispatchNext()
@@ -239,15 +497,28 @@ const sendControl = (action: LX.Player.StatusButtonActions, value?: unknown) => 
 }
 
 export const control = (action: string, value?: unknown): { ok: boolean, message: string } => {
+  const isBrowser = playbackOwner == 'browser'
   switch (action) {
     case 'play':
       if (!nowPlaying && queue.length) {
         void dispatchNext()
         break
       }
+      if (isBrowser) {
+        browserState.status = 'playing'
+        stateRevision++
+        scheduleUpdate()
+        break
+      }
       sendControl('play')
       break
     case 'pause':
+      if (isBrowser) {
+        browserState.status = 'paused'
+        stateRevision++
+        scheduleUpdate()
+        break
+      }
       sendControl('pause')
       break
     case 'next': {
@@ -265,6 +536,13 @@ export const control = (action: string, value?: unknown): { ok: boolean, message
       const now = Date.now()
       if (now - lastReplayAt < REPLAY_COOLDOWN) return { ok: true, message: 'ok' }
       lastReplayAt = now
+      if (isBrowser) {
+        browserState.progress = 0
+        browserState.status = 'playing'
+        stateRevision++
+        scheduleUpdate()
+        break
+      }
       sendControl('seek', 0)
       sendControl('play')
       break
@@ -272,8 +550,14 @@ export const control = (action: string, value?: unknown): { ok: boolean, message
     case 'seek': {
       const progress = Number(value)
       if (!Number.isFinite(progress) || progress < 0) return { ok: false, message: '进度无效' }
-      const duration = global.lx.player_status.duration
+      const duration = isBrowser ? browserState.duration : global.lx.player_status.duration
       if (duration && progress > duration) return { ok: false, message: '进度超出范围' }
+      if (isBrowser) {
+        browserState.progress = progress
+        stateRevision++
+        scheduleUpdate()
+        break
+      }
       sendControl('seek', progress)
       break
     }
@@ -281,6 +565,96 @@ export const control = (action: string, value?: unknown): { ok: boolean, message
       const volume = Number(value)
       if (!Number.isFinite(volume) || volume < 0 || volume > 1) return { ok: false, message: '音量无效' }
       sendControl('volume', volume)
+      break
+    }
+    // 歌词字号档位（0~2），手机与大屏共用，改动立即广播
+    case 'lyricFont': {
+      const level = Math.floor(Number(value))
+      if (!Number.isFinite(level)) return { ok: false, message: '字号无效' }
+      lyric.font = Math.min(LYRIC_FONT_LEVELS - 1, Math.max(0, level))
+      scheduleUpdate()
+      break
+    }
+    // 歌词偏移（秒，-2~2，步长 0.5），正数表示歌词提前
+    case 'lyricOffset': {
+      const offset = Number(value)
+      if (!Number.isFinite(offset)) return { ok: false, message: '偏移无效' }
+      lyric.offset = Math.min(2, Math.max(-2, Math.round(offset / LYRIC_OFFSET_STEP) * LYRIC_OFFSET_STEP))
+      scheduleUpdate()
+      break
+    }
+    // 演唱声态：original 原唱 / cut 伴唱 / guide 导唱；accompaniment（L2 纯伴奏）就绪前等同伴唱
+    case 'vocalMode': {
+      const mode = String(value)
+      if (mode != 'original' && mode != 'cut' && mode != 'guide' && mode != 'accompaniment') {
+        return { ok: false, message: '声态无效' }
+      }
+      vocalMode = mode == 'accompaniment' ? 'cut' : mode
+      scheduleUpdate()
+      break
+    }
+    // 导唱模式下原唱残留占比，就近归到 0 / 0.15 / 0.3 / 0.5
+    case 'guide': {
+      const level = Number(value)
+      if (!Number.isFinite(level)) return { ok: false, message: '导唱音量无效' }
+      guideLevel = GUIDE_LEVELS.reduce((prev, cur) => (Math.abs(cur - level) < Math.abs(prev - level) ? cur : prev), GUIDE_LEVELS[0])
+      scheduleUpdate()
+      break
+    }
+    // 升降调（半音，-6~+6）
+    case 'pitch': {
+      const semitones = Number(value)
+      if (!Number.isFinite(semitones)) return { ok: false, message: '升降调无效' }
+      pitch = Math.min(PITCH_MAX, Math.max(PITCH_MIN, Math.round(semitones)))
+      scheduleUpdate()
+      break
+    }
+    // 麦克风音量（0~1），K歌独立于全局音量
+    case 'micVolume': {
+      const volume = Number(value)
+      if (!Number.isFinite(volume)) return { ok: false, message: '麦克风音量无效' }
+      micVolume = Math.min(1, Math.max(0, volume))
+      scheduleUpdate()
+      break
+    }
+    // 麦克风静音；value 为 true/false，或传 'toggle' 取反
+    case 'micMute': {
+      micMuted = value === 'toggle' ? !micMuted : value === true || value === 'true'
+      scheduleUpdate()
+      break
+    }
+    // 伴奏音量（0~1），独立于全局 player.volume
+    case 'musicVolume': {
+      const volume = Number(value)
+      if (!Number.isFinite(volume)) return { ok: false, message: '伴奏音量无效' }
+      musicVolume = Math.min(1, Math.max(0, volume))
+      scheduleUpdate()
+      break
+    }
+    // 麦克风混响预设：off / bright / warm / hall
+    case 'reverb': {
+      const presets: LX.Ktv.ReverbPreset[] = ['off', 'bright', 'warm', 'hall']
+      if (!presets.includes(value as LX.Ktv.ReverbPreset)) return { ok: false, message: '混响预设无效' }
+      reverb = value as LX.Ktv.ReverbPreset
+      scheduleUpdate()
+      break
+    }
+    // 气氛音效（掌声 / 喝彩 / 嘘声）
+    case 'effect': {
+      const result = playEffect(value as LX.Ktv.EffectKind)
+      if (!result.ok) return result
+      break
+    }
+    // 发声方切换：desktop 桌面播放器 / browser 浏览器 <audio>
+    case 'playbackOwner': {
+      const result = setPlaybackOwner(value as LX.Ktv.PlaybackOwner)
+      if (!result.ok) return result
+      break
+    }
+    // 录音开关：仅桌面发声模式可用，一首一文件
+    case 'recording': {
+      const result = setRecording(!!value)
+      if (!result.ok) return result
       break
     }
     default:
@@ -297,6 +671,30 @@ export const handlePlayerStatus = (patch: Partial<LX.Player.Status>) => {
   scheduleUpdate()
 }
 
+// 模式 B：大屏浏览器上报播放进度/暂停状态；播完时自动切下一首
+export const reportBrowserProgress = (input: {
+  progress?: unknown
+  duration?: unknown
+  status?: unknown
+  ended?: unknown
+}): { ok: boolean, message: string } => {
+  if (playbackOwner != 'browser') return { ok: false, message: '当前不是浏览器发声模式' }
+  if (input?.ended === true) {
+    handleEnded()
+    return { ok: true, message: 'ok' }
+  }
+  const progress = Number(input?.progress)
+  if (Number.isFinite(progress) && progress >= 0) browserState.progress = progress
+  const duration = Number(input?.duration)
+  if (Number.isFinite(duration) && duration > 0) browserState.duration = duration
+  if (input?.status == 'playing' || input?.status == 'paused' || input?.status == 'stoped') {
+    browserState.status = input.status as 'playing' | 'paused' | 'stoped'
+  }
+  stateRevision++
+  scheduleUpdate()
+  return { ok: true, message: 'ok' }
+}
+
 export const resetSession = () => {
   queue = []
   nowPlaying = null
@@ -307,6 +705,20 @@ export const resetSession = () => {
   lastClearAt = 0
   lastReplayAt = 0
   stateRevision = 0
+  lyric = { font: 1, offset: 0 }
+  vocalMode = 'original'
+  guideLevel = 0.3
+  pitch = 0
+  micVolume = 1
+  micMuted = false
+  musicVolume = 1
+  reverb = 'off'
+  playbackOwner = 'desktop'
+  playUrl = ''
+  browserState = { status: 'stoped', progress: 0, duration: 0 }
+  recording = false
+  lastScore = null
+  lastEffectAt = 0
   if (notifyTimer) {
     clearTimeout(notifyTimer)
     notifyTimer = null

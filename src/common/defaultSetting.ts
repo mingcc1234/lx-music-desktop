@@ -153,6 +153,11 @@ const defaultSetting: LX.AppSetting = {
   'ktv.port': '23333',
   'ktv.bindLan': true,
   'ktv.requireInvite': false,
+  'ktv.publicHost': '',
+  'ktv.maxPerMember': 0,
+  'ktv.countdown': true,
+  'ktv.micDeviceId': '',
+  'ktv.scoring': false,
 
   // 'theme.id': 'blue_plus',
   'theme.id': 'green',

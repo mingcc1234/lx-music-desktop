@@ -15,6 +15,7 @@ export const ktv = reactive<{
     address: [],
     hostName: '',
     url: '',
+    fixedUrl: '',
     screenUrl: '',
     qr: '',
     ticketExpireAt: 0,

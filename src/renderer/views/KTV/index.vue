@@ -25,8 +25,12 @@
         <div :class="$style.card">
           <p :class="$style.cardTitle">手机扫码或输入地址点歌</p>
           <img :class="$style.qr" :src="ktv.status.qr" alt="KTV QR" />
-          <p :class="$style.url">{{ ktv.status.url }}</p>
-          <p :class="$style.tip">同一 Wi-Fi 下，手机浏览器直接打开上方地址也能进入</p>
+          <p :class="$style.url">{{ ktv.status.fixedUrl }}</p>
+          <p :class="$style.tip">同一 Wi-Fi 下，手机浏览器直接打开上方地址就能进入；建议收藏，以后不用再扫码</p>
+          <div :class="$style.screenActions">
+            <base-btn min @click="copyFixedUrl">复制点歌地址</base-btn>
+          </div>
+          <p v-if="fixedCopyTip" :class="$style.copyTip">{{ fixedCopyTip }}</p>
         </div>
 
         <div :class="$style.card">
@@ -57,7 +61,9 @@
               <base-btn min @click="control('pause')">暂停</base-btn>
               <base-btn min @click="control('replay')">重唱</base-btn>
               <base-btn min @click="control('next')">切歌</base-btn>
+              <base-btn min outline @click="cycleVocalMode">{{ vocalModeText }}</base-btn>
             </div>
+            <p v-if="ktv.session?.lastScore" :class="$style.score">上一首娱乐评分：{{ ktv.session.lastScore.score }} 分（非专业评判）</p>
           </template>
           <p v-else :class="$style.tip">队列空闲，用手机点一首歌吧</p>
         </div>
@@ -111,6 +117,10 @@
               <span v-if="item.suggestion" :class="$style.diagnoseSuggestion">下一步：{{ item.suggestion }}</span>
             </li>
           </ul>
+          <div :class="$style.diagnoseActions">
+            <base-btn min @click="copyDiagnose">复制自检报告</base-btn>
+            <span v-if="diagnoseTip" :class="$style.copyTip">{{ diagnoseTip }}</span>
+          </div>
         </div>
       </div>
     </div>
@@ -143,6 +153,8 @@ export default {
     const history = computed(() => ktv.session?.history ?? [])
     const nextSong = computed(() => queue.value[0] ?? null)
     const copyTip = ref('')
+    const fixedCopyTip = ref('')
+    const diagnoseTip = ref('')
     const progressPercent = computed(() => {
       const duration = state.value.duration
       if (!duration) return '0%'
@@ -166,6 +178,40 @@ export default {
     const control = (action) => {
       void sendKtvAction('control', { action })
     }
+    // 演唱声态：原唱 → 伴唱 → 导唱 循环切换（G4 大屏/键盘切伴奏的桌面等价入口）
+    const vocalModeText = computed(() => {
+      switch (ktv.session?.vocalMode) {
+        case 'original': return '原唱'
+        case 'guide': return '导唱'
+        default: return '伴唱'
+      }
+    })
+    const cycleVocalMode = () => {
+      const current = ktv.session?.vocalMode ?? 'cut'
+      const order = ['original', 'cut', 'guide']
+      const next = order[(order.indexOf(current) + 1) % order.length]
+      void sendKtvAction('control', { action: 'vocalMode', value: next })
+    }
+    // 本地键盘操作：仅当 K歌页面挂载时生效，不注册全局热键；mod+ 组合键交给全局热键处理
+    const handleKeydown = (event) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return
+      const tag = event.target?.tagName
+      if (tag == 'INPUT' || tag == 'TEXTAREA' || tag == 'SELECT') return
+      let action = ''
+      switch (event.code) {
+        case 'Space':
+          if (tag == 'BUTTON') return
+          action = state.value.status == 'playing' ? 'pause' : 'play'
+          break
+        case 'ArrowRight': action = 'next'; break
+        case 'ArrowLeft':
+        case 'Enter': action = 'replay'; break
+        case 'KeyV': cycleVocalMode(); return
+        default: return
+      }
+      event.preventDefault()
+      control(action)
+    }
     const moveTop = (item) => {
       void sendKtvAction('queueTop', { queueId: item.queueId })
     }
@@ -181,6 +227,14 @@ export default {
       void sendKtvAction('queueAdd', { musicInfo: item.musicInfo, requestedBy: item.requestedBy }).then(result => {
         copyTip.value = result?.message ?? ''
       })
+    }
+    const copyFixedUrl = async() => {
+      try {
+        await navigator.clipboard.writeText(ktv.status.fixedUrl)
+        fixedCopyTip.value = '点歌地址已复制，手机收藏后长期可用'
+      } catch {
+        fixedCopyTip.value = '复制失败，请手动选择地址复制'
+      }
     }
     const copyScreenUrl = async() => {
       try {
@@ -201,6 +255,23 @@ export default {
         ktv.diagnosing = false
       })
     }
+    // 诊断导出：把自检结果拼成纯文本，便于复制粘贴给家人/反馈问题时使用
+    const copyDiagnose = async() => {
+      if (!ktv.diagnose) return
+      const lines = [`K歌设备自检 ${new Date().toLocaleString()}`]
+      for (const item of ktv.diagnose.items) {
+        lines.push(`[${statusText(item.status)}] ${item.label}：${item.detail}${item.suggestion ? `（下一步：${item.suggestion}）` : ''}`)
+      }
+      try {
+        await navigator.clipboard.writeText(lines.join('\n'))
+        diagnoseTip.value = '自检报告已复制'
+      } catch {
+        diagnoseTip.value = '复制失败，请手动记录'
+      }
+      setTimeout(() => {
+        diagnoseTip.value = ''
+      }, 3000)
+    }
     const formatTime = (time) => {
       if (!time || !Number.isFinite(time)) return '00:00'
       const total = Math.max(0, Math.floor(time))
@@ -220,9 +291,11 @@ export default {
       refreshStatus()
       refreshSession()
       refreshTimer = setInterval(refreshStatus, 60000)
+      window.addEventListener('keydown', handleKeydown)
     })
     onBeforeUnmount(() => {
       if (refreshTimer) clearInterval(refreshTimer)
+      window.removeEventListener('keydown', handleKeydown)
     })
 
     return {
@@ -234,6 +307,7 @@ export default {
       history,
       nextSong,
       copyTip,
+      fixedCopyTip,
       progressPercent,
       refreshStatus,
       openSetting,
@@ -242,11 +316,16 @@ export default {
       remove,
       clearQueue,
       queueAgain,
+      copyFixedUrl,
       copyScreenUrl,
       openScreen,
       handleDiagnose,
+      copyDiagnose,
+      diagnoseTip,
       formatTime,
       statusText,
+      vocalModeText,
+      cycleVocalMode,
     }
   },
 }
@@ -406,8 +485,14 @@ export default {
 }
 .controls {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   margin-top: 10px;
+}
+.score {
+  margin-top: 8px;
+  font-size: 12px;
+  opacity: .7;
 }
 .queue {
   display: flex;
@@ -500,6 +585,16 @@ export default {
 }
 .diagnoseSuggestion {
   flex-basis: 100%;
+  font-size: 12px;
+  opacity: .7;
+}
+.diagnoseActions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+}
+.copyTip {
   font-size: 12px;
   opacity: .7;
 }
