@@ -182,6 +182,7 @@
     "needle": "github:lyswhut/needle#93299ac841b7e9a9f82ca7279b88aaaeda404060",
     "onnxruntime-node": "^1.31.1",
     "qrcode-generator": "^2.0.4",
+    "selfsigned": "^5.5.0",
     "sortablejs": "^1.15.7",
     "tunnel": "^0.0.6",
     "undici": "^7.30.2",

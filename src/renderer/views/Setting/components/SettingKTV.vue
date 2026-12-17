@@ -47,6 +47,24 @@ dd.gap-top
         base-input.gap-left(:class="$style.hostInput" :model-value="appSetting['ktv.publicHost']" :placeholder="$t('setting__ktv_public_host_tip')" @update:model-value="setPublicHost")
     .p.small {{ $t('setting__ktv_public_host_hint') }}
     .p.gap-top
+      .p.small HTTPS 证书
+      div
+        base-btn.gap-left(min :outline="httpsCertMode !== 'selfsigned'" @click="setHttpsCertMode('selfsigned')") 自动生成自签证书
+        base-btn.gap-left(min :outline="httpsCertMode !== 'custom'" @click="setHttpsCertMode('custom')") 使用自定义证书
+      .p.small(v-show="httpsCertMode === 'selfsigned'") 自动生成本地根 CA 与服务端证书；手机扫描 KTV 页「安装证书」二维码安装并信任后即可使用麦克风。
+      div(v-show="httpsCertMode !== 'selfsigned'")
+        .p.small 证书文件（PEM，可包含完整证书链）
+        div
+          base-input.gap-left(:class="$style.hostInput" :model-value="appSetting['ktv.httpsCertPath']" placeholder="例如 C:/certs/fullchain.pem" @update:model-value="setHttpsCertPath")
+          base-btn.gap-left(min @click="selectHttpsCert") 选择文件
+        .p.small 私钥文件（PEM）
+        div
+          base-input.gap-left(:class="$style.hostInput" :model-value="appSetting['ktv.httpsKeyPath']" placeholder="例如 C:/certs/privkey.pem" @update:model-value="setHttpsKeyPath")
+          base-btn.gap-left(min @click="selectHttpsKey") 选择文件
+        .p.small 修改后会自动重启 K歌 服务；需配合「对外域名/公网地址」使用 https:// 且域名与证书一致，并确保路由器与防火墙已放通端口。
+      .p.small 当前证书：{{ certSummary }}
+      .p.small(v-show="!!ktv.status.certWarning" :class="$style.certWarning") 提示：{{ ktv.status.certWarning }}
+    .p.gap-top
       .p.small {{ $t('setting__ktv_max_per_member') }}
       div
         base-input.gap-left(:class="$style.numInput" :model-value="appSetting['ktv.maxPerMember']" type="number" :placeholder="$t('setting__ktv_max_per_member_tip')" @update:model-value="setMaxPerMember")
@@ -64,7 +82,7 @@ import { ktv } from '@renderer/store/ktv'
 import { appSetting, updateSetting } from '@renderer/store/setting'
 import { debounce } from '@common/utils'
 import { useRouter } from '@common/utils/vueRouter'
-import { sendKtvAction } from '@renderer/utils/ipc'
+import { sendKtvAction, showSelectDialog } from '@renderer/utils/ipc'
 
 export default {
   name: 'SettingKTV',
@@ -80,6 +98,50 @@ export default {
       const num = Math.max(0, Math.floor(Number(value) || 0))
       updateSetting({ 'ktv.maxPerMember': num })
     }, 500)
+
+    // HTTPS 证书配置：自动自签 / 自定义证书与私钥文件
+    const httpsCertMode = ref(appSetting['ktv.httpsCertMode'] === 'custom' ? 'custom' : 'selfsigned')
+    watch(() => appSetting['ktv.httpsCertMode'], val => {
+      httpsCertMode.value = val === 'custom' ? 'custom' : 'selfsigned'
+    })
+    const setHttpsCertMode = (mode) => {
+      if (httpsCertMode.value === mode) return
+      updateSetting({ 'ktv.httpsCertMode': mode })
+    }
+    const setHttpsCertPath = debounce(value => {
+      updateSetting({ 'ktv.httpsCertPath': String(value ?? '').trim() })
+    }, 800)
+    const setHttpsKeyPath = debounce(value => {
+      updateSetting({ 'ktv.httpsKeyPath': String(value ?? '').trim() })
+    }, 800)
+    const selectHttpsFile = (key) => {
+      void showSelectDialog({
+        title: key === 'ktv.httpsCertPath' ? '选择 HTTPS 证书文件' : '选择 HTTPS 私钥文件',
+        defaultPath: appSetting[key] || undefined,
+        properties: ['openFile'],
+        filters: [
+          { name: 'PEM 证书 / 私钥', extensions: ['pem', 'crt', 'cer', 'key', 'txt'] },
+          { name: '所有文件', extensions: ['*'] },
+        ],
+      }).then(result => {
+        if (result.canceled || !result.filePaths?.length) return
+        updateSetting({ [key]: result.filePaths[0] })
+      }).catch(() => {})
+    }
+    const selectHttpsCert = () => { selectHttpsFile('ktv.httpsCertPath') }
+    const selectHttpsKey = () => { selectHttpsFile('ktv.httpsKeyPath') }
+    const certSummary = computed(() => {
+      if (!ktv.status.status) return ktv.status.message || 'K歌服务未启动'
+      if (!ktv.status.certFingerprint) return '未就绪'
+      const modeText = ktv.status.certMode === 'custom' ? '自定义证书' : '自签证书'
+      const expire = ktv.status.certValidTo ? `，有效期至 ${new Date(ktv.status.certValidTo).toLocaleDateString()}` : ''
+      const issuer = ktv.status.certIssuer ? `（颁发者 ${ktv.status.certIssuer}）` : ''
+      return `${modeText}：${ktv.status.certSubject || '未知主题'}${issuer}${expire}`
+    })
+    // 进入设置页时刷新一次状态，保证证书信息是最新的
+    void sendKtvAction('status').then((status) => {
+      if (status) Object.assign(ktv.status, status)
+    }).catch(() => {})
 
     // 麦克风输入设备列表（需先授予麦克风权限才能拿到设备名）
     const micDevices = ref([])
@@ -172,6 +234,13 @@ export default {
       addressText,
       setPort,
       setPublicHost,
+      httpsCertMode,
+      setHttpsCertMode,
+      setHttpsCertPath,
+      setHttpsKeyPath,
+      selectHttpsCert,
+      selectHttpsKey,
+      certSummary,
       setMaxPerMember,
       micDevices,
       micDeviceId,
@@ -190,6 +259,9 @@ export default {
 @import '@renderer/assets/styles/layout.less';
 .portInput[disabled] {
   opacity: .8 !important;
+}
+.certWarning {
+  color: #e6a23c;
 }
 .hostInput {
   width: 260px;

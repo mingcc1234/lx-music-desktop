@@ -84,6 +84,7 @@
         <button id="tab-history" class="tab" type="button" role="tab" data-tab="history">已唱</button>
         <button id="tab-fav" class="tab" type="button" role="tab" data-tab="favorite">收藏</button>
         <button id="tab-record" class="tab" type="button" role="tab" data-tab="record">录音</button>
+        <button id="tab-mic" class="tab" type="button" role="tab" data-tab="mic">话筒</button>
       </nav>
 
       <section id="panel-search" class="panel" role="tabpanel" aria-label="点歌">
@@ -178,6 +179,27 @@
         </div>
         <p class="list-hint">录音只存在电脑上，最多保留最近 500MB；唱完可在这里回放、导出到电脑「下载」目录，或删掉。</p>
         <div id="recordings" class="list"></div>
+      </section>
+
+      <section id="panel-mic" class="panel" role="tabpanel" aria-label="手机话筒" hidden>
+        <div class="list-head">
+          <span class="list-head__title">手机当话筒</span>
+          <span class="list-head__count" id="phone-mic-state">未开启</span>
+        </div>
+        <p class="list-hint" id="phone-mic-hint">开启后这台手机的声音会在 K歌 演唱时实时传到电脑，参与混响、录音和评分；为降低延迟与回声，开启手机话筒时会自动关闭混响。请保持本页面在前台。</p>
+        <div class="phone-mic-card">
+          <div class="phone-mic-level" aria-hidden="true"><i id="phone-mic-level-fill"></i></div>
+          <button id="btn-phone-mic" class="btn btn--primary btn--block" type="button">开启手机话筒</button>
+          <p class="phone-mic-tip" id="phone-mic-tip"></p>
+          <button id="btn-phone-monitor" class="btn btn--monitor btn--block" type="button">开启手机本地监听</button>
+          <div class="phone-mic-monitor-row">
+            <span class="phone-mic-monitor-label">监听音量</span>
+            <input id="phone-monitor-volume" class="range" type="range" min="0" max="100" step="1" value="80" aria-label="本地监听音量" />
+            <span class="phone-mic-monitor-val" id="phone-monitor-volume-val">80</span>
+          </div>
+          <p class="phone-mic-tip">本地监听为手机本机实时直通（零网络延迟），建议佩戴耳机避免与电脑/电视音箱产生啸叫；开启后仍会同时发送到电脑/大屏。</p>
+        </div>
+        <p class="list-hint">提示：手机外放的音乐也会被麦克风录进去，建议手机靠近嘴边，电脑 / 电视伴奏音量不要开太大；切到后台或关闭页面会自动停止。</p>
       </section>
     </section>
 

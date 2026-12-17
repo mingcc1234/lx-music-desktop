@@ -12,6 +12,8 @@ export const ktv = reactive<{
   cachedSongs: LX.Music.MusicInfo[]
   // 收藏歌单 id（按收藏顺序，空闲缓存/分轨时排在最后）
   favoriteIds: string[]
+  // 当前在线（正在当作话筒）的手机
+  phoneMics: LX.Ktv.PhoneMicInfo[]
 }>({
   status: {
     status: false,
@@ -23,6 +25,16 @@ export const ktv = reactive<{
     url: '',
     fixedUrl: '',
     screenUrl: '',
+    certUrl: '',
+    certQr: '',
+    caFingerprint: '',
+    certMode: 'selfsigned',
+    certFingerprint: '',
+    certSubject: '',
+    certIssuer: '',
+    certValidTo: 0,
+    certNames: '',
+    certWarning: '',
     qr: '',
     ticketExpireAt: 0,
   },
@@ -33,4 +45,5 @@ export const ktv = reactive<{
   hostPlaying: false,
   cachedSongs: [],
   favoriteIds: [],
+  phoneMics: [],
 })

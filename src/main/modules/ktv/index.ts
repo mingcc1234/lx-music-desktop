@@ -8,6 +8,7 @@ import * as session from './session'
 import * as recordings from './recordings'
 import * as stems from './stems'
 import * as songs from './songs'
+import * as phoneMic from './phoneMic'
 import { clearLyricDiskCache, removeLyricDiskCache } from './lyric'
 import { clearCoverCache, removeCoverCache } from './covers'
 
@@ -146,6 +147,8 @@ export default () => {
         songs.flush()
         return { ok: true, message: `已删除缓存：${musicInfo.name || '未知歌曲'}`, info: await stems.getCacheInfo() }
       }
+      case 'phoneMics':
+        return phoneMic.getActiveMics()
     }
   })
 

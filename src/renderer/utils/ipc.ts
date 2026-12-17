@@ -883,3 +883,10 @@ export const onKtvStem = (listener: LX.IpcRendererEventListenerParams<LX.Ktv.Ste
     rendererOff(KTV_RENDERER_EVENT_NAME.stem, listener)
   }
 }
+
+export const onKtvPhoneMic = (listener: LX.IpcRendererEventListenerParams<LX.Ktv.PhoneMicEvent>): RemoveListener => {
+  rendererOn(KTV_RENDERER_EVENT_NAME.phoneMic, listener)
+  return () => {
+    rendererOff(KTV_RENDERER_EVENT_NAME.phoneMic, listener)
+  }
+}

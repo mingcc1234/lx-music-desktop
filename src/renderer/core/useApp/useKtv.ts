@@ -59,6 +59,14 @@ export default () => {
     void sendKtvAction<LX.Ktv.Status>('status').then(applyStatus).catch(() => {})
   })
 
+  // HTTPS 证书模式/路径变化需要重启服务重新加载证书（自签模式下修改备用路径无需重启）
+  watch(() => [appSetting['ktv.httpsCertMode'], appSetting['ktv.httpsCertPath'], appSetting['ktv.httpsKeyPath']], (value, oldValue) => {
+    if (!appSetting['ktv.enable']) return
+    const mode = value[0]
+    if (mode !== 'custom' && oldValue && oldValue[0] === mode) return
+    void handleEnable(true, appSetting['ktv.port'], appSetting['ktv.bindLan'])
+  })
+
   if (appSetting['ktv.enable']) {
     void handleEnable(true, appSetting['ktv.port'], appSetting['ktv.bindLan'])
   }

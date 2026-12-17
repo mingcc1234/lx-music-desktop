@@ -284,9 +284,19 @@ const parseInterval = (interval?: string | null) => {
 // 浏览器是否参与发声（浏览器发声 / 同时发声）
 export const isBrowserOwner = () => playbackOwner != 'desktop'
 
+export const getPlaybackOwner = (): LX.Ktv.PlaybackOwner => playbackOwner
+
 export const getRecordingState = () => recording
 export const setRecordingState = (value: boolean) => {
   recording = value
+  scheduleUpdate()
+}
+
+// 手机话筒接入时默认关闭混响，降低延迟感与房间声反馈；用户仍可在演唱中手动再开启
+export const resetReverbForPhoneMic = () => {
+  if (reverb == 'off') return
+  reverb = 'off'
+  schedulePersist()
   scheduleUpdate()
 }
 
@@ -587,6 +597,8 @@ export const getSnapshot = (): LX.Ktv.SessionSnapshot => {
     lastScore,
   }
 }
+
+export const hasNowPlaying = () => !!nowPlaying
 
 // 按 queueId 找歌：优先当前演唱，其次队列；不传 queueId 时返回当前演唱
 export const findQueueItem = (queueId?: string | null): LX.Ktv.QueueItem | null => {

@@ -1,4 +1,6 @@
 import http from 'node:http'
+import https from 'node:https'
+import net from 'node:net'
 import path from 'node:path'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -13,10 +15,12 @@ import { KTV_RENDERER_EVENT_NAME } from '@common/ipcNames'
 import { sendEvent } from '@main/modules/winMain'
 import * as auth from './auth'
 import * as session from './session'
+import * as certs from './certs'
 import { request, resetBridge } from './bridge'
 import { diagnose } from './diagnose'
 import { clearLyricCache, getLyric } from './lyric'
 import * as songs from './songs'
+import * as phoneMic from './phoneMic'
 import * as recordings from './recordings'
 import * as stems from './stems'
 import { resolveStemFile } from './stems'
@@ -38,12 +42,19 @@ const MIME_TYPES: Record<string, string> = {
   '.txt': 'text/plain; charset=utf-8',
 }
 
+// 主端口通过协议嗅探同时兼容 HTTPS 与 HTTP（HTTP 统一 301 跳转 HTTPS）；
+// 辅助 HTTP 服务仅用于证书安装引导与本机内部音频资源
+let mainServer: net.Server | null = null
+let httpsServer: https.Server | null = null
+let redirectServer: http.Server | null = null
 let httpServer: http.Server | null = null
 let wss: WebSocketServer | null = null
 let heartbeatTimer: NodeJS.Timeout | null = null
 let sockets = new Set<Socket>()
 let currentPort = '23333'
+let currentHttpPort = ''
 let currentBindLan = true
+let certInfo: certs.KtvCertificateBundle | null = null
 // 热门榜缓存，避免频繁请求音源
 const HOT_CACHE_TTL = 10 * 60 * 1000
 let hotCache: { at: number, list: LX.Music.MusicInfo[] } | null = null
@@ -57,6 +68,16 @@ let status: LX.Ktv.Status = {
   url: '',
   fixedUrl: '',
   screenUrl: '',
+  certUrl: '',
+  certQr: '',
+  caFingerprint: '',
+  certMode: 'selfsigned',
+  certFingerprint: '',
+  certSubject: '',
+  certIssuer: '',
+  certValidTo: 0,
+  certNames: '',
+  certWarning: '',
   qr: '',
   ticketExpireAt: 0,
 }
@@ -167,24 +188,37 @@ const createQr = (text: string) => {
   return qr.createDataURL(6, 8)
 }
 
-// 对外地址：可填公网域名/反向代理前缀（如 https://ktv.example.com 或 ktv.example.com:8443），留空则使用局域网 IP
+// 对外地址：可填公网域名/反向代理前缀（如 https://ktv.example.com 或 ktv.example.com:8443），留空则使用局域网 IP；未写协议时默认按 https 处理
 const getPublicOrigin = () => {
   const raw = String(global.lx.appSetting['ktv.publicHost'] ?? '').trim().replace(/\/+$/, '')
   if (!raw) return ''
-  return /^https?:\/\//i.test(raw) ? raw : `http://${raw}`
+  return /^https?:\/\//i.test(raw) ? raw : `https://${raw}`
 }
-const buildBaseUrl = (port: string) => getPublicOrigin() || `http://${getLanAddress()}:${port}`
+const buildBaseUrl = (port: string) => getPublicOrigin() || `https://${getLanAddress()}:${port}`
 
 const buildJoinUrl = (port: string, ticket: string) => `${buildBaseUrl(port)}/ktv/?t=${ticket}`
-// 大屏入口：不带票据，直接输入即可打开（开了「只允许扫码进入」时用带票据的 buildScreenJoinUrl）
-const buildScreenUrl = (port: string) => `${buildBaseUrl(port)}/ktv/screen`
+// 大屏入口统一走 HTTPS；辅助 HTTP 仅用于手机首次安装证书的引导页与电脑端内部音频资源
+const buildScreenUrl = () => `${buildBaseUrl(currentPort)}/ktv/screen`
 // 固定入口：不带票据，收藏后长期可用（没开「只允许扫码进入」时无需扫码、无需重新登录）
 const buildFixedUrl = (port: string) => `${buildBaseUrl(port)}/ktv/`
+// 证书安装引导页走辅助 HTTP，手机尚未信任自签证书也能打开
+const buildCertUrl = () => {
+  if (!currentHttpPort) return ''
+  const host = currentBindLan ? getLanAddress() : '127.0.0.1'
+  return `http://${host}:${currentHttpPort}/ktv/cert`
+}
+
+// 证书告警：自定义证书加载/过期提示 + 与当前对外地址不匹配的提示
+const getCertWarning = () => {
+  const publicHost = String(global.lx.appSetting?.['ktv.publicHost'] ?? '')
+  return [certInfo?.warning ?? '', certs.getHostMismatchWarning(publicHost)].filter(Boolean).join('；')
+}
 
 export const getStatus = (): LX.Ktv.Status => {
   if (!status.status) return { ...status }
   // 二维码内容保留带票据的地址，开启「只允许扫码进入」时扫码才能通过校验
   const joinUrl = buildJoinUrl(currentPort, auth.getTicket())
+  const certUrl = buildCertUrl()
   return {
     ...status,
     port: currentPort,
@@ -193,7 +227,17 @@ export const getStatus = (): LX.Ktv.Status => {
     hostName: os.hostname(),
     url: buildFixedUrl(currentPort),
     fixedUrl: buildFixedUrl(currentPort),
-    screenUrl: buildScreenUrl(currentPort),
+    screenUrl: buildScreenUrl(),
+    certUrl,
+    certQr: certUrl ? createQr(certUrl) : '',
+    caFingerprint: certInfo?.caFingerprint ?? '',
+    certMode: certInfo?.source ?? 'selfsigned',
+    certFingerprint: certInfo?.certFingerprint ?? '',
+    certSubject: certInfo?.certSubject ?? '',
+    certIssuer: certInfo?.certIssuer ?? '',
+    certValidTo: certInfo?.certValidTo ?? 0,
+    certNames: certInfo?.certNames ?? '',
+    certWarning: getCertWarning(),
     qr: createQr(joinUrl),
     ticketExpireAt: auth.getTicketExpireAt(),
   }
@@ -213,6 +257,18 @@ const broadcastToScreens = (message: unknown) => {
   const data = JSON.stringify(message)
   for (const client of wss.clients) {
     if ((client as any).isScreen && client.readyState == WebSocket.OPEN) client.send(data)
+  }
+}
+
+// 大屏浏览器发声时，把手机麦克风 PCM 二进制帧直接转发给大屏客户端混音输出
+const broadcastBinaryToScreens = (data: Buffer) => {
+  if (!wss) return
+  for (const client of wss.clients) {
+    if ((client as any).isScreen && client.readyState == WebSocket.OPEN) {
+      try {
+        client.send(data, { binary: true })
+      } catch {}
+    }
   }
 }
 
@@ -952,6 +1008,49 @@ const handleRequest = (req: http.IncomingMessage, res: http.ServerResponse) => {
     return
   }
 
+  // 证书安装引导页（辅助 HTTP 端口，手机未信任自签证书时也能打开）
+  if (subPath == '/cert' || subPath == '/cert/') {
+    if (!certInfo) {
+      sendText(res, 503, '证书尚未就绪')
+      return
+    }
+    const html = certs.renderCertInstallPage({
+      bundle: certInfo,
+      joinUrl: buildJoinUrl(currentPort, auth.getTicket()),
+      fixedUrl: buildFixedUrl(currentPort),
+    })
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    })
+    res.end(html)
+    return
+  }
+
+  // CA 证书下载：Android 用 crt，iOS 用 mobileconfig 描述文件
+  if ((subPath == '/ca.crt' || subPath == '/ca.mobileconfig') && (req.method == 'GET' || req.method == 'HEAD')) {
+    if (!certInfo) {
+      sendText(res, 503, '证书尚未就绪')
+      return
+    }
+    const isMobile = subPath == '/ca.mobileconfig'
+    const body = Buffer.from(isMobile ? certInfo.mobileConfig : certInfo.caCert, 'utf8')
+    res.writeHead(200, {
+      'Content-Type': isMobile ? 'application/x-apple-aspen-config' : 'application/x-x509-ca-cert',
+      'Content-Length': body.length,
+      'Content-Disposition': `attachment; filename="${isMobile ? 'lx-music-ktv-ca.mobileconfig' : 'lx-music-ktv-ca.crt'}"`,
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    })
+    if (req.method == 'HEAD') {
+      res.end()
+      return
+    }
+    res.end(body)
+    return
+  }
+
   // 本地缓存的歌曲封面图片
   if (subPath.startsWith('/cover/') && (req.method == 'GET' || req.method == 'HEAD')) {
     const key = subPath.slice('/cover/'.length)
@@ -1080,6 +1179,58 @@ const handleRequest = (req: http.IncomingMessage, res: http.ServerResponse) => {
   serveStatic(res, subPath)
 }
 
+const getRequestPathname = (req: http.IncomingMessage) => {
+  try {
+    return decodeURIComponent(new URL(req.url ?? '/', 'http://localhost').pathname)
+  } catch {
+    return ''
+  }
+}
+
+const isCertInstallPath = (pathname: string) => {
+  return pathname == '/ktv/cert' || pathname == '/ktv/cert/' || pathname == '/ktv/ca.crt' || pathname == '/ktv/ca.mobileconfig'
+}
+
+// HTTP 跳转目标：优先对外域名；辅助 HTTP 端口上的请求需要把端口替换为 HTTPS 主端口
+const buildHttpsRedirectUrl = (req: http.IncomingMessage, fromHttpPort: boolean) => {
+  const publicOrigin = getPublicOrigin()
+  const pathWithQuery = req.url ?? '/'
+  if (publicOrigin) return `${publicOrigin}${pathWithQuery}`
+  const rawHost = typeof req.headers.host == 'string' ? req.headers.host.trim() : ''
+  if (!rawHost) return `https://${getLanAddress()}:${currentPort}${pathWithQuery}`
+  if (fromHttpPort) {
+    const match = /^(\[[^\]]+\]|[^:]+)(?::\d+)?$/.exec(rawHost)
+    if (match) return `https://${match[1]}:${currentPort}${pathWithQuery}`
+  }
+  return `https://${rawHost}${pathWithQuery}`
+}
+
+const sendHttpsRedirect = (req: http.IncomingMessage, res: http.ServerResponse, fromHttpPort: boolean) => {
+  const target = buildHttpsRedirectUrl(req, fromHttpPort)
+  const body = `Redirecting to ${target}`
+  res.writeHead(301, {
+    Location: target,
+    'Content-Type': 'text/plain; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store',
+  })
+  res.end(req.method == 'HEAD' ? undefined : body)
+}
+
+// 主端口收到的明文 HTTP 请求：统一跳转 HTTPS
+const handleMainHttpRedirect = (req: http.IncomingMessage, res: http.ServerResponse) => {
+  sendHttpsRedirect(req, res, false)
+}
+
+// 辅助 HTTP 端口：本机内部资源（分轨/缓存音频等）与证书安装引导页保留 HTTP，其余浏览器请求跳转 HTTPS
+const handleFallbackHttpRequest = (req: http.IncomingMessage, res: http.ServerResponse) => {
+  if (isLocalRequest(req) || isCertInstallPath(getRequestPathname(req))) {
+    handleRequest(req, res)
+    return
+  }
+  sendHttpsRedirect(req, res, true)
+}
+
 const handleUpgrade = (req: http.IncomingMessage, socket: Duplex, head: Buffer) => {
   const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`)
   if (url.pathname != '/ktv/ws') {
@@ -1092,66 +1243,216 @@ const handleUpgrade = (req: http.IncomingMessage, socket: Duplex, head: Buffer) 
     socket.destroy()
     return
   }
+  const nickname = auth.getNickname(token) ?? ''
   wss?.handleUpgrade(req, socket, head, (client) => {
-    ;(client as any).isScreen = auth.getNickname(token) == '电视大屏'
+    ;(client as any).isScreen = nickname == '电视大屏'
+    ;(client as any).nickname = nickname
     wss?.emit('connection', client, req)
   })
 }
 
-const handleStartServer = async(port: number, ip: string) => new Promise<void>((resolve, reject) => {
-  const server = http.createServer(handleRequest)
-  server.on('upgrade', handleUpgrade)
-  server.on('error', (error) => {
+const trackConnection = (socket: Socket) => {
+  sockets.add(socket)
+  socket.once('close', () => {
+    sockets.delete(socket)
+  })
+}
+
+const listenServer = async(server: net.Server, port: number, ip: string): Promise<number> => new Promise((resolve, reject) => {
+  const cleanup = () => {
+    server.removeListener('listening', onListening)
+    server.removeListener('error', onError)
+  }
+  const onListening = () => {
+    cleanup()
+    const address = server.address()
+    resolve(typeof address == 'object' && address ? address.port : port)
+  }
+  const onError = (error: Error) => {
+    cleanup()
     reject(error)
-  })
-  server.on('connection', (socket) => {
-    sockets.add(socket)
-    socket.once('close', () => {
-      sockets.delete(socket)
-    })
-  })
-  server.on('listening', () => {
-    httpServer = server
-    wss = new WebSocketServer({ noServer: true })
-    wss.on('connection', (client) => {
-      ;(client as any).isAlive = true
-      client.on('pong', () => {
-        ;(client as any).isAlive = true
-      })
-      client.on('message', (raw) => {
-        const text = Array.isArray(raw)
-          ? Buffer.concat(raw).toString('utf8')
-          : Buffer.isBuffer(raw)
-            ? raw.toString('utf8')
-            : Buffer.from(raw).toString('utf8')
-        let message: any
-        try {
-          message = JSON.parse(text)
-        } catch {
-          return
-        }
-        if (message?.type == 'ping') {
-          client.send(JSON.stringify({ type: 'pong', data: Date.now() }))
-        }
-      })
-      client.send(JSON.stringify({ type: 'snapshot', data: session.getSnapshot() }))
-    })
-    heartbeatTimer = setInterval(() => {
-      wss?.clients.forEach((client) => {
-        if ((client as any).isAlive == false) {
-          client.terminate()
-          return
-        }
-        ;(client as any).isAlive = false
-        client.ping()
-      })
-    }, 30000)
-    resolve()
-  })
+  }
+  server.once('listening', onListening)
+  server.once('error', onError)
   server.listen(port, ip)
 })
 
-const handleStopServer = async() => new Promise<void>((resolve) => {
+const closeServer = async(server: net.Server): Promise<void> => new Promise((resolve) => {
+  try {
+    server.close(() => {
+      resolve()
+    })
+  } catch {
+    resolve()
+  }
+})
+
+const setupRealtime = () => {
+  phoneMic.setScreenBroadcaster(broadcastBinaryToScreens)
+  wss = new WebSocketServer({ noServer: true })
+  wss.on('connection', (client) => {
+    ;(client as any).isAlive = true
+    client.on('pong', () => {
+      ;(client as any).isAlive = true
+    })
+    client.on('message', (raw, isBinary) => {
+      if (isBinary) {
+        phoneMic.handleAudioFrame(client, raw)
+        return
+      }
+      const text = Array.isArray(raw)
+        ? Buffer.concat(raw).toString('utf8')
+        : Buffer.isBuffer(raw)
+          ? raw.toString('utf8')
+          : Buffer.from(raw).toString('utf8')
+      let message: any
+      try {
+        message = JSON.parse(text)
+      } catch {
+        return
+      }
+      if (message?.type == 'ping') {
+        client.send(JSON.stringify({ type: 'pong', data: Date.now() }))
+        return
+      }
+      if (message?.type == 'micStart' || message?.type == 'micStop') {
+        phoneMic.handleControl(client, message)
+      }
+    })
+    client.on('close', () => {
+      phoneMic.handleClose(client)
+    })
+    client.send(JSON.stringify({ type: 'snapshot', data: session.getSnapshot() }))
+  })
+  heartbeatTimer = setInterval(() => {
+    wss?.clients.forEach((client) => {
+      if ((client as any).isAlive == false) {
+        client.terminate()
+        return
+      }
+      ;(client as any).isAlive = false
+      client.ping()
+    })
+  }, 30000)
+}
+
+// 辅助 HTTP 服务：仅证书安装引导页与本机内部音频资源；优先紧跟主端口，冲突则顺延或由系统分配
+const startHttpFallbackServer = async(preferredPort: number, ip: string): Promise<{ server: http.Server, port: number }> => {
+  const candidates: number[] = []
+  for (let offset = 1; offset <= 10; offset++) {
+    const candidate = preferredPort + offset
+    if (candidate <= 65535) candidates.push(candidate)
+  }
+  candidates.push(0)
+  let lastError: any
+  for (const candidate of candidates) {
+    const server = http.createServer(handleFallbackHttpRequest)
+    server.on('connection', trackConnection)
+    try {
+      const actualPort = await listenServer(server, candidate, ip)
+      server.on('error', (error) => {
+        console.error('KTV HTTP server error:', error)
+      })
+      return { server, port: actualPort }
+    } catch (err: any) {
+      lastError = err
+      try {
+        server.close()
+      } catch {}
+      if (err?.code != 'EADDRINUSE' && err?.code != 'EACCES') break
+    }
+  }
+  throw lastError ?? new Error('辅助 HTTP 服务启动失败')
+}
+
+const handleStartServer = async(port: number, ip: string) => {
+  const bundle = await certs.ensureCertificates()
+  certInfo = bundle
+
+  const secureServer = https.createServer({ key: bundle.key, cert: bundle.cert }, handleRequest)
+  secureServer.on('upgrade', handleUpgrade)
+  secureServer.on('connection', trackConnection)
+  secureServer.on('error', (error) => {
+    console.error('KTV HTTPS server error:', error)
+  })
+  httpsServer = secureServer
+
+  const redirect = http.createServer(handleMainHttpRedirect)
+  redirect.on('connection', trackConnection)
+  redirect.on('error', (error) => {
+    console.error('KTV HTTP redirect server error:', error)
+  })
+  redirectServer = redirect
+
+  // 同一主端口嗅探首个字节：TLS 握手走 HTTPS，明文 HTTP 统一 301 跳转到 HTTPS
+  const listener = net.createServer({ pauseOnConnect: true }, (socket) => {
+    trackConnection(socket)
+    socket.on('error', () => {
+      try {
+        socket.destroy()
+      } catch {}
+    })
+    const timer = setTimeout(() => {
+      if (!socket.destroyed) socket.destroy()
+    }, 15000)
+    socket.once('close', () => {
+      clearTimeout(timer)
+    })
+    socket.once('readable', () => {
+      clearTimeout(timer)
+      const chunk = socket.read(1)
+      if (!chunk) {
+        socket.destroy()
+        return
+      }
+      socket.unshift(chunk)
+      try {
+        if (chunk[0] === 0x16) secureServer.emit('connection', socket)
+        else redirect.emit('connection', socket)
+      } catch (err) {
+        console.error('KTV protocol detect failed:', err)
+        socket.destroy()
+      }
+    })
+  })
+  listener.on('error', (error) => {
+    console.error('KTV listener error:', error)
+  })
+  try {
+    await listenServer(listener, port, ip)
+  } catch (err) {
+    httpsServer = null
+    redirectServer = null
+    certInfo = null
+    try {
+      listener.close()
+    } catch {}
+    await closeServer(secureServer)
+    throw err
+  }
+  mainServer = listener
+
+  let fallback: { server: http.Server, port: number }
+  try {
+    fallback = await startHttpFallbackServer(port, ip)
+  } catch (err) {
+    httpsServer = null
+    redirectServer = null
+    certInfo = null
+    const main = mainServer
+    mainServer = null
+    if (main) await closeServer(main)
+    await closeServer(secureServer)
+    throw err
+  }
+  httpServer = fallback.server
+  currentHttpPort = String(fallback.port)
+  setupRealtime()
+}
+
+const handleStopServer = async() => {
+  phoneMic.setScreenBroadcaster(null)
+  phoneMic.reset()
   if (heartbeatTimer) {
     clearInterval(heartbeatTimer)
     heartbeatTimer = null
@@ -1163,16 +1464,29 @@ const handleStopServer = async() => new Promise<void>((resolve) => {
   }
   for (const socket of sockets) socket.destroy()
   sockets.clear()
-  if (!httpServer) {
-    resolve()
-    return
+  const servers: net.Server[] = []
+  if (mainServer) {
+    servers.push(mainServer)
+    mainServer = null
   }
-  const server = httpServer
-  httpServer = null
-  server.close(() => {
-    resolve()
-  })
-})
+  if (httpsServer) {
+    servers.push(httpsServer)
+    httpsServer = null
+  }
+  if (redirectServer) {
+    servers.push(redirectServer)
+    redirectServer = null
+  }
+  if (httpServer) {
+    servers.push(httpServer)
+    httpServer = null
+  }
+  currentHttpPort = ''
+  certInfo = null
+  await Promise.all(servers.map(async(server) => {
+    await closeServer(server)
+  }))
+}
 
 export const stopServer = async(): Promise<LX.Ktv.Status> => {
   if (!status.status) {
@@ -1183,6 +1497,16 @@ export const stopServer = async(): Promise<LX.Ktv.Status> => {
       url: '',
       fixedUrl: '',
       screenUrl: '',
+      certUrl: '',
+      certQr: '',
+      caFingerprint: '',
+      certMode: 'selfsigned',
+      certFingerprint: '',
+      certSubject: '',
+      certIssuer: '',
+      certValidTo: 0,
+      certNames: '',
+      certWarning: '',
       qr: '',
       address: [],
     }
@@ -1204,6 +1528,16 @@ export const stopServer = async(): Promise<LX.Ktv.Status> => {
     url: '',
     fixedUrl: '',
     screenUrl: '',
+    certUrl: '',
+    certQr: '',
+    caFingerprint: '',
+    certMode: 'selfsigned',
+    certFingerprint: '',
+    certSubject: '',
+    certIssuer: '',
+    certValidTo: 0,
+    certNames: '',
+    certWarning: '',
     qr: '',
     address: [],
   }
@@ -1220,6 +1554,7 @@ export const startServer = async(port: string, bindLan: boolean): Promise<LX.Ktv
     }
   }
   if (status.status) await handleStopServer()
+  phoneMic.reset()
   resetBridge()
   stems.reset()
 
@@ -1240,7 +1575,8 @@ export const startServer = async(port: string, bindLan: boolean): Promise<LX.Ktv
   currentBindLan = bindLan
 
   await handleStartServer(portNum, bindLan ? '0.0.0.0' : '127.0.0.1').then(() => {
-    stems.setServerPort(currentPort)
+    // 桌面端渲染进程通过本机 HTTP 读取分轨与缓存音频，避免 Electron 校验证书的问题
+    stems.setServerPort(currentHttpPort)
     status = {
       status: true,
       message: '',
@@ -1250,11 +1586,23 @@ export const startServer = async(port: string, bindLan: boolean): Promise<LX.Ktv
       hostName: os.hostname(),
       url: buildFixedUrl(currentPort),
       fixedUrl: buildFixedUrl(currentPort),
-      screenUrl: buildScreenUrl(currentPort),
+      screenUrl: buildScreenUrl(),
+      certUrl: '',
+      certQr: '',
+      caFingerprint: certInfo?.caFingerprint ?? '',
+      certMode: certInfo?.source ?? 'selfsigned',
+      certFingerprint: certInfo?.certFingerprint ?? '',
+      certSubject: certInfo?.certSubject ?? '',
+      certIssuer: certInfo?.certIssuer ?? '',
+      certValidTo: certInfo?.certValidTo ?? 0,
+      certNames: certInfo?.certNames ?? '',
+      certWarning: certInfo?.warning ?? '',
       qr: '',
       ticketExpireAt: auth.getTicketExpireAt(),
     }
   }).catch((err: any) => {
+    currentHttpPort = ''
+    certInfo = null
     status = {
       ...status,
       status: false,
@@ -1263,6 +1611,16 @@ export const startServer = async(port: string, bindLan: boolean): Promise<LX.Ktv
       url: '',
       fixedUrl: '',
       screenUrl: '',
+      certUrl: '',
+      certQr: '',
+      caFingerprint: '',
+      certMode: 'selfsigned',
+      certFingerprint: '',
+      certSubject: '',
+      certIssuer: '',
+      certValidTo: 0,
+      certNames: '',
+      certWarning: '',
       qr: '',
     }
   })

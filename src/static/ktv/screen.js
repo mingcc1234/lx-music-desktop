@@ -94,6 +94,16 @@
     audioSinkId: '',
     soundDevicesSupported: false,
     soundDevices: [],
+    // 手机麦克风混音（大屏浏览器发声时由主进程直接转发 PCM 帧，使用独立 AudioContext，避免影响伴奏播放）
+    phoneMicWorkletReady: false,
+    phoneMicWorkletPromise: null,
+    phoneMicWorkletFailed: false,
+    phoneMicCtx: null,
+    phoneMicHpf: null,
+    phoneMicGain: null,
+    phoneMicNodes: {},
+    phoneMicResumeAt: 0,
+    phoneMicGestureTipShown: false,
   }
 
   var SPECTRUM_BARS = 32
@@ -439,6 +449,7 @@
     closeWs()
     var protocol = location.protocol === 'https:' ? 'wss' : 'ws'
     var ws = new WebSocket(protocol + '://' + location.host + '/ktv/ws?k=' + encodeURIComponent(app.token))
+    ws.binaryType = 'arraybuffer'
     app.ws = ws
     ws.onopen = function () {
       app.wsConnected = true
@@ -452,6 +463,10 @@
       checkAssetVersion()
     }
     ws.onmessage = function (event) {
+      if (typeof event.data !== 'string') {
+        handleScreenPhoneMicFrame(event.data)
+        return
+      }
       var message
       try {
         message = JSON.parse(event.data)
@@ -810,6 +825,7 @@
       var promise = ctx.setSinkId(app.audioSinkId || '')
       if (promise && promise.catch) promise.catch(function () {})
     } catch (e) {}
+    applyScreenPhoneMicSink(app.phoneMicCtx)
   }
 
   /* ---------- 升降调（Web Audio 实时变调） ---------- */
@@ -957,6 +973,11 @@
   }
 
   function handlePitchGesture() {
+    // 用户手势内创建/恢复手机麦独立音频上下文（不触碰伴奏播放链路）
+    if (isActiveBrowserPlayer() && !app.phoneMicWorkletReady && !app.phoneMicWorkletFailed) {
+      ensureScreenPhoneMicGraph()
+    }
+    resumeScreenPhoneMicContext()
     if (!app.audioCtx) return
     if (app.audioCtx.state === 'running') {
       if (app.pitchPending) applyPitchRouting()
@@ -965,6 +986,148 @@
     resumePitchContext().then(function () {
       applyPitchRouting()
     })
+  }
+
+  /* ---------- 手机麦克风混音（大屏浏览器发声时，独立 AudioContext，不影响伴奏 <audio>） ---------- */
+
+  function applyScreenPhoneMicSink(ctx) {
+    if (!ctx || typeof ctx.setSinkId !== 'function') return
+    try {
+      var promise = ctx.setSinkId(app.audioSinkId || '')
+      if (promise && promise.catch) promise.catch(function () {})
+    } catch (e) {}
+  }
+
+  function applyScreenPhoneMicGain() {
+    var gain = app.phoneMicGain
+    var ctx = app.phoneMicCtx
+    if (!gain || !ctx) return
+    var snapshot = app.snapshot || {}
+    var volume = typeof snapshot.micVolume === 'number' ? snapshot.micVolume : 1
+    var target = snapshot.micMuted ? 0 : Math.max(0, Math.min(1, volume))
+    var now = ctx.currentTime || 0
+    try {
+      gain.gain.cancelScheduledValues(now)
+      gain.gain.setValueAtTime(gain.gain.value, now)
+      gain.gain.linearRampToValueAtTime(target, now + 0.04)
+    } catch (e) {
+      gain.gain.value = target
+    }
+  }
+
+  function resumeScreenPhoneMicContext() {
+    var ctx = app.phoneMicCtx
+    if (!ctx || ctx.state === 'running') return Promise.resolve()
+    try {
+      var promise = ctx.resume()
+      return promise && promise.then ? promise.catch(function () {}) : Promise.resolve()
+    } catch (e) {
+      return Promise.resolve()
+    }
+  }
+
+  function ensureScreenPhoneMicGraph() {
+    if (app.phoneMicWorkletReady) return Promise.resolve(true)
+    if (app.phoneMicWorkletFailed) return Promise.resolve(false)
+    if (app.phoneMicWorkletPromise) return app.phoneMicWorkletPromise
+    var AudioCtx = window.AudioContext || window.webkitAudioContext
+    if (!AudioCtx || !window.AudioWorkletNode) {
+      app.phoneMicWorkletFailed = true
+      return Promise.resolve(false)
+    }
+    app.phoneMicWorkletPromise = new Promise(function (resolve) {
+      var ctx
+      try {
+        ctx = new AudioCtx({ latencyHint: 'interactive' })
+      } catch (e) {
+        resolve(false)
+        return
+      }
+      app.phoneMicCtx = ctx
+      if (!ctx.audioWorklet || typeof ctx.audioWorklet.addModule !== 'function') {
+        resolve(false)
+        return
+      }
+      applyScreenPhoneMicSink(ctx)
+      ctx.audioWorklet.addModule('/ktv/screen-phone-mic-worklet.js').then(function () {
+        app.phoneMicHpf = ctx.createBiquadFilter()
+        app.phoneMicHpf.type = 'highpass'
+        app.phoneMicHpf.frequency.value = 100
+        app.phoneMicGain = ctx.createGain()
+        app.phoneMicGain.gain.value = 1
+        app.phoneMicHpf.connect(app.phoneMicGain)
+        app.phoneMicGain.connect(ctx.destination)
+        app.phoneMicWorkletReady = true
+        applyScreenPhoneMicGain()
+        resolve(true)
+      }).catch(function () {
+        resolve(false)
+      })
+    }).then(function (ok) {
+      if (!ok) app.phoneMicWorkletFailed = true
+      app.phoneMicWorkletPromise = null
+      return ok
+    })
+    return app.phoneMicWorkletPromise
+  }
+
+  function ensureScreenPhoneMicNode(streamId) {
+    var node = app.phoneMicNodes[streamId]
+    if (node) return node
+    var ctx = app.phoneMicCtx
+    if (!ctx || !app.phoneMicHpf) return null
+    try {
+      node = new window.AudioWorkletNode(ctx, 'screen-phone-mic-processor', {
+        numberOfInputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [1],
+      })
+      node.connect(app.phoneMicHpf)
+      app.phoneMicNodes[streamId] = node
+      return node
+    } catch (e) {
+      return null
+    }
+  }
+
+  // 主进程转发的手机麦二进帧：streamId(1) + version(1) + sampleRate(4) + seq(2) + PCM(Int16LE)
+  function handleScreenPhoneMicFrame(data) {
+    if (!(data instanceof ArrayBuffer) || data.byteLength <= 8) return
+    if (!isActiveBrowserPlayer()) return
+    var bytes = new Uint8Array(data)
+    if (bytes[1] !== 1) return
+    var view = new DataView(data)
+    var streamId = bytes[0]
+    var sampleRate = view.getUint32(2, true)
+    var pcmBytes = data.byteLength - 8
+    if (pcmBytes % 2 !== 0) pcmBytes--
+    if (pcmBytes <= 0) return
+    if (!app.phoneMicWorkletReady) {
+      if (!app.phoneMicWorkletFailed) ensureScreenPhoneMicGraph()
+      return
+    }
+    var ctx = app.phoneMicCtx
+    if (!ctx) return
+    if (ctx.state !== 'running') {
+      // 浏览器限制自动播放时需用户点击一次解锁音频上下文
+      var now = Date.now()
+      if (now - app.phoneMicResumeAt > 500) {
+        app.phoneMicResumeAt = now
+        resumeScreenPhoneMicContext()
+      }
+      if (!app.phoneMicGestureTipShown) {
+        app.phoneMicGestureTipShown = true
+        toast('点击大屏任意位置以启用手机话筒')
+      }
+      return
+    }
+    var node = ensureScreenPhoneMicNode(streamId)
+    if (!node) return
+    var copy = new Uint8Array(pcmBytes)
+    copy.set(bytes.subarray(8, 8 + pcmBytes))
+    try {
+      node.port.postMessage({ type: 'audio', sampleRate: sampleRate, samples: copy.buffer }, [copy.buffer])
+    } catch (e) {}
   }
 
   function refreshSoundDevices() {
@@ -1315,6 +1478,7 @@
       }
       return
     }
+    applyScreenPhoneMicGain()
     maybeProbeAutoplay()
     var snapshot = app.snapshot || {}
     var playUrl = snapshot.playUrl || ''

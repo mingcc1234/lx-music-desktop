@@ -23,14 +23,38 @@
     <div v-else :class="$style.body">
       <div :class="$style.left">
         <div :class="$style.card">
-          <p :class="$style.cardTitle">手机扫码或输入地址点歌</p>
+          <p :class="$style.cardTitle">手机扫码或输入地址点歌（HTTPS）</p>
           <img :class="$style.qr" :src="ktv.status.qr" alt="KTV QR" />
           <p :class="$style.url">{{ ktv.status.fixedUrl }}</p>
-          <p :class="$style.tip">同一 Wi-Fi 下，手机浏览器直接打开上方地址就能进入；建议收藏，以后不用再扫码</p>
+          <p :class="$style.tip">同一网络下（局域网或公网），手机浏览器打开上方地址就能进入；建议收藏，以后不用再扫码。<span v-show="ktv.status.certMode !== 'custom'">首次使用手机当麦克风前，请先扫描下方二维码安装并信任本地证书。</span><span v-show="ktv.status.certMode === 'custom'">公网访问请确认域名与证书一致。</span></p>
           <div :class="$style.screenActions">
             <base-btn min @click="copyFixedUrl">复制点歌地址</base-btn>
           </div>
           <p v-if="fixedCopyTip" :class="$style.copyTip">{{ fixedCopyTip }}</p>
+        </div>
+
+        <div :class="$style.card">
+          <p :class="$style.cardTitle">{{ ktv.status.certMode === 'custom' ? '手机当话筒 · 自定义 HTTPS 证书' : '手机当话筒 · 安装证书' }}</p>
+          <div v-show="ktv.status.certMode === 'custom'">
+            <p :class="$style.tip">当前使用自定义证书，手机无需安装本地 CA；请通过 https:// 开头且与证书域名一致的公网地址访问（需完成端口映射或反向代理）。</p>
+            <p :class="$style.url">{{ ktv.status.certSubject }}</p>
+            <p :class="$style.tip">颁发者：{{ ktv.status.certIssuer || '-' }}</p>
+            <p :class="$style.tip">有效期至：{{ formatCertDate(ktv.status.certValidTo) }}</p>
+            <p v-if="ktv.status.certNames" :class="$style.fingerprint">证书覆盖：{{ ktv.status.certNames }}</p>
+            <p v-if="ktv.status.certFingerprint" :class="$style.fingerprint">证书指纹（SHA-256）：{{ ktv.status.certFingerprint }}</p>
+            <p v-if="ktv.status.certWarning" :class="$style.error">{{ ktv.status.certWarning }}</p>
+          </div>
+          <div v-show="ktv.status.certMode !== 'custom'">
+            <img v-if="ktv.status.certQr" :class="$style.qrSmall" :src="ktv.status.certQr" alt="证书安装 QR" />
+            <p :class="$style.tip">手机浏览器只在 HTTPS 安全连接下允许使用麦克风。用手机扫这个码，按页面提示安装并信任「LX Music KTV」本地证书，再打开上面的点歌地址即可</p>
+            <p :class="$style.url">{{ ktv.status.certUrl }}</p>
+            <div :class="$style.screenActions">
+              <base-btn min outline @click="copyCertUrl">复制证书页地址</base-btn>
+            </div>
+            <p v-if="certCopyTip" :class="$style.copyTip">{{ certCopyTip }}</p>
+            <p v-if="ktv.status.caFingerprint" :class="$style.fingerprint">CA 证书指纹（SHA-256）：{{ ktv.status.caFingerprint }}</p>
+            <p v-if="ktv.status.certWarning" :class="$style.error">{{ ktv.status.certWarning }}</p>
+          </div>
         </div>
 
         <div :class="$style.card">
@@ -71,6 +95,7 @@
             <p :class="$style.shortcutTip">快捷键：空格 播放/暂停 · ← 重唱 · → 切歌 · V 切换声态</p>
           </template>
           <p v-else :class="$style.tip">队列空闲，用手机或下方搜索点一首歌吧</p>
+          <p v-show="phoneMicText" :class="$style.by">手机话筒：{{ phoneMicText }}</p>
         </div>
 
         <div :class="$style.card">
@@ -257,6 +282,7 @@ export default {
       mute: false,
     })
     const nowPlaying = computed(() => ktv.session?.nowPlaying ?? null)
+    const phoneMicText = computed(() => (ktv.phoneMics ?? []).map(item => item.nickname).filter(Boolean).join('、'))
     const queue = computed(() => ktv.session?.queue ?? [])
     const history = computed(() => ktv.session?.history ?? [])
     const nextSong = computed(() => queue.value[0] ?? null)
@@ -420,6 +446,7 @@ export default {
     })
     const copyTip = ref('')
     const fixedCopyTip = ref('')
+    const certCopyTip = ref('')
     const diagnoseTip = ref('')
     // 桌面端点歌：搜索结果只写入 KTV 队列，不直接操作普通播放器
     const searchKeyword = ref('')
@@ -692,6 +719,14 @@ export default {
         fixedCopyTip.value = '复制失败，请手动选择地址复制'
       }
     }
+    const copyCertUrl = async() => {
+      try {
+        await navigator.clipboard.writeText(ktv.status.certUrl)
+        certCopyTip.value = '证书安装页地址已复制'
+      } catch {
+        certCopyTip.value = '复制失败，请手动选择地址复制'
+      }
+    }
     const copyScreenUrl = async() => {
       try {
         await navigator.clipboard.writeText(ktv.status.screenUrl)
@@ -735,6 +770,11 @@ export default {
       const second = String(total % 60).padStart(2, '0')
       return `${minute}:${second}`
     }
+    const formatCertDate = (time) => {
+      if (!time) return '-'
+      const date = new Date(time)
+      return Number.isNaN(date.getTime()) ? '-' : date.toLocaleDateString()
+    }
     const statusText = (status) => {
       switch (status) {
         case 'ok': return '正常'
@@ -765,6 +805,7 @@ export default {
       ktv,
       state,
       nowPlaying,
+      phoneMicText,
       queue,
       history,
       nextSong,
@@ -790,6 +831,7 @@ export default {
       clearHistory,
       copyTip,
       fixedCopyTip,
+      certCopyTip,
       progressPercent,
       refreshStatus,
       openSetting,
@@ -799,12 +841,14 @@ export default {
       clearQueue,
       queueAgain,
       copyFixedUrl,
+      copyCertUrl,
       copyScreenUrl,
       openScreen,
       handleDiagnose,
       copyDiagnose,
       diagnoseTip,
       formatTime,
+      formatCertDate,
       statusText,
       vocalModeText,
       cycleVocalMode,
@@ -941,6 +985,20 @@ export default {
   height: 210px;
   border-radius: 8px;
   background-color: #fff;
+}
+.qrSmall {
+  width: 160px;
+  height: 160px;
+  border-radius: 8px;
+  background-color: #fff;
+}
+.fingerprint {
+  margin-top: 8px;
+  font-size: 10px;
+  line-height: 1.5;
+  text-align: left;
+  word-break: break-all;
+  opacity: .5;
 }
 .url {
   margin-top: 8px;

@@ -173,6 +173,24 @@ declare namespace LX {
       at: number
     }
 
+    // 手机麦克风客户端信息
+    interface PhoneMicInfo {
+      clientId: string
+      nickname: string
+      sampleRate: number
+      frames: number
+      connectedAt: number
+    }
+
+    // 主进程下发给渲染进程的手机麦克风事件：在线列表或单帧 PCM 音频
+    type PhoneMicEvent = {
+      type: 'state'
+      data: { mics: PhoneMicInfo[] }
+    } | {
+      type: 'audio'
+      data: { clientId: string, seq: number, sampleRate: number, pcm: ArrayBuffer }
+    }
+
     interface Status {
       status: boolean
       message: string
@@ -183,6 +201,23 @@ declare namespace LX {
       url: string
       fixedUrl: string
       screenUrl: string
+      // 手机安装自签 CA 证书的引导页地址（辅助 HTTP 端口）
+      certUrl: string
+      // 证书引导页二维码（DataURL）
+      certQr: string
+      // 本地 CA 证书 SHA-256 指纹，用于手机端核对
+      caFingerprint: string
+      // 当前生效的 HTTPS 证书信息（自签或自定义）
+      certMode: 'selfsigned' | 'custom'
+      certFingerprint: string
+      certSubject: string
+      certIssuer: string
+      // 证书到期时间戳（毫秒）
+      certValidTo: number
+      // 证书覆盖的域名 / IP（SAN 摘要）
+      certNames: string
+      // 自定义证书回退或域名不匹配等提示
+      certWarning: string
       qr: string
       ticketExpireAt: number
     }
@@ -262,6 +297,7 @@ declare namespace LX {
     | Action<'cacheOpen'>
     | Action<'cacheSetMax', { maxGb: number }>
     | Action<'cacheClear'>
+    | Action<'phoneMics'>
 
     interface LyricWord {
       // 相对整首歌的毫秒时间

@@ -1671,6 +1671,96 @@ em {
   justify-content: flex-end;
 }
 
+/* ---------- 手机当话筒 ---------- */
+
+.phone-mic-card {
+  margin-top: 12px;
+  padding: 16px;
+  border-radius: 18px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.04);
+  display: grid;
+  gap: 12px;
+}
+
+.phone-mic-level {
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.phone-mic-level i {
+  display: block;
+  width: 0;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--brand), var(--brand-2));
+  transition: width 0.08s linear;
+}
+
+.phone-mic-card .btn {
+  margin: 0;
+}
+
+.phone-mic-card .btn.is-active {
+  background: linear-gradient(135deg, #ff6b81, #ff4d7e);
+}
+
+.phone-mic-card .btn:disabled {
+  opacity: 0.45;
+}
+
+.btn--monitor {
+  min-height: 40px;
+  font-size: 14px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text);
+}
+
+.btn--monitor.is-active {
+  background: linear-gradient(135deg, #0f8a4b, #0ab861);
+  color: #fff;
+}
+
+.phone-mic-monitor-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.phone-mic-monitor-label,
+.phone-mic-monitor-val {
+  flex: none;
+  font-size: 12px;
+  color: var(--dim);
+}
+
+.phone-mic-monitor-label {
+  width: 56px;
+}
+
+.phone-mic-monitor-val {
+  width: 32px;
+  text-align: right;
+}
+
+.phone-mic-monitor-row .range {
+  flex: 1;
+  min-width: 0;
+}
+
+.phone-mic-tip {
+  min-height: 18px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--dim);
+}
+
+.phone-mic-tip.is-error {
+  color: #ff8a9b;
+}
+
 /* ---------- 提示 ---------- */
 
 .net-banner {

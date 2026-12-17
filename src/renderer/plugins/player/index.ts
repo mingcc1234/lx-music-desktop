@@ -94,6 +94,11 @@ let micVolume = 1
 let micMuted = false
 const MIC_FADE = 0.08
 
+// 手机麦克风：每部手机一个 AudioWorkletNode，输出注入同一条麦克风处理链
+const remoteMicNodes = new Map<string, AudioWorkletNode>()
+let phoneMicWorkletReady = false
+let phoneMicWorkletLoading: Promise<boolean> | null = null
+
 // K歌混响/EQ 预设（仅作用于麦克风支路，不影响伴奏）
 export type KtvReverbPreset = 'off' | 'bright' | 'warm' | 'hall'
 interface KtvReverbConfig { file: string, send: number, tone: number }
@@ -723,12 +728,22 @@ const applyMicReverb = () => {
   })
 }
 
-const destroyMicChain = () => {
+// 本地麦克风来源（getUserMedia）与手机麦克风共用后面的处理链
+const stopLocalMicSource = () => {
   // 让仍在等待 getUserMedia 的旧请求失效
   micRequestSeq++
-  detachPitchDetect()
   micSourceNode?.disconnect()
   micSourceNode = null
+  if (micStream) {
+    for (const track of micStream.getTracks()) track.stop()
+    micStream = null
+  }
+}
+
+const destroyMicChain = () => {
+  stopAllPhoneMics()
+  detachPitchDetect()
+  stopLocalMicSource()
   if (micHPFNode) {
     micHPFNode.disconnect()
     micHPFNode = null
@@ -754,10 +769,6 @@ const destroyMicChain = () => {
     micReverbReturnNode = null
   }
   micConvolverFilePath = ''
-  if (micStream) {
-    for (const track of micStream.getTracks()) track.stop()
-    micStream = null
-  }
 }
 
 const applyMicGain = () => {
@@ -769,41 +780,16 @@ const applyMicGain = () => {
   micGainNode.gain.linearRampToValueAtTime(target, now + MIC_FADE)
 }
 
-// 打开或切换麦克风输入设备；同一设备重复调用只刷新音量
-export const startMic = async(deviceId?: string): Promise<boolean> => {
-  initAdvancedAudioFeatures()
-  const id = deviceId ?? micDeviceId
-  if (micStream && id == micDeviceId) {
-    applyMicGain()
-    return true
-  }
-  destroyMicChain()
-  micDeviceId = id
-  const seq = ++micRequestSeq
+// 确保麦克风处理链（高通 -> 音量 -> 干路音色 / 混响 -> 混入点 B）存在；本地/手机麦克风都接到 micHPF 之前
+const ensureMicChain = (): boolean => {
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        deviceId: id ? { exact: id } : undefined,
-        // 演唱场景关闭三件套，避免人声被削弱、自动增益拉扯音量
-        echoCancellation: false,
-        noiseSuppression: false,
-        autoGainControl: false,
-      },
-    })
-    // 设备在等待授权期间被切换/关闭：丢弃这次结果，避免残留第二个麦克风流
-    if (seq != micRequestSeq) {
-      for (const track of stream.getTracks()) track.stop()
-      return false
-    }
-    // eslint-disable-next-line require-atomic-updates
-    micStream = stream
+    initAdvancedAudioFeatures()
   } catch (err) {
-    console.error('Get microphone failed:', err)
-    // eslint-disable-next-line require-atomic-updates
-    micStream = null
+    console.error('Init audio for microphone failed:', err)
     return false
   }
-  micSourceNode = audioContext.createMediaStreamSource(micStream)
+  if (!audioContext || !ktvMicMix) return false
+  if (micHPFNode && micGainNode && micToneNode && micReverbSendNode && micConvolverNode && micReverbReturnNode) return true
   micHPFNode = audioContext.createBiquadFilter()
   micHPFNode.type = 'highpass'
   micHPFNode.frequency.value = 100
@@ -822,7 +808,6 @@ export const startMic = async(deviceId?: string): Promise<boolean> => {
   micReverbReturnNode = audioContext.createGain()
   micReverbReturnNode.gain.value = 1
 
-  micSourceNode.connect(micHPFNode)
   micHPFNode.connect(micGainNode)
   micGainNode.connect(micToneNode)
   micToneNode.connect(ktvMicMix)
@@ -834,6 +819,130 @@ export const startMic = async(deviceId?: string): Promise<boolean> => {
   applyMicGain()
   if (ktvPitchEnabled) attachPitchDetect()
   return true
+}
+
+// 打开或切换电脑麦克风输入设备；同一设备重复调用只刷新音量
+export const startMic = async(deviceId?: string): Promise<boolean> => {
+  initAdvancedAudioFeatures()
+  const id = deviceId ?? micDeviceId
+  if (micStream && id == micDeviceId) {
+    applyMicGain()
+    return true
+  }
+  stopLocalMicSource()
+  micDeviceId = id
+  const seq = ++micRequestSeq
+  let stream: MediaStream
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        deviceId: id ? { exact: id } : undefined,
+        // 演唱场景关闭三件套，避免人声被削弱、自动增益拉扯音量
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+      },
+    })
+  } catch (err) {
+    console.error('Get microphone failed:', err)
+    return false
+  }
+  // 设备在等待授权期间被切换/关闭：丢弃这次结果，避免残留第二个麦克风流
+  if (seq != micRequestSeq) {
+    for (const track of stream.getTracks()) track.stop()
+    return false
+  }
+  if (!ensureMicChain()) {
+    for (const track of stream.getTracks()) track.stop()
+    return false
+  }
+  // eslint-disable-next-line require-atomic-updates
+  micStream = stream
+  micSourceNode = audioContext.createMediaStreamSource(micStream)
+  micSourceNode.connect(micHPFNode!)
+  applyMicGain()
+  if (ktvPitchEnabled) attachPitchDetect()
+  return true
+}
+
+// 仅停止电脑麦克风来源，保留处理链（手机麦克风接管时使用）
+export const stopLocalMic = () => {
+  stopLocalMicSource()
+}
+
+const loadPhoneMicWorklet = async(audioCtx: AudioContext): Promise<boolean> => {
+  if (phoneMicWorkletReady) return true
+  if (phoneMicWorkletLoading) return await phoneMicWorkletLoading
+  phoneMicWorkletLoading = audioCtx.audioWorklet.addModule(new URL(
+    /* webpackChunkName: 'ktv_phone_mic.audioWorklet' */
+    './ktv/phone-mic-processor.js',
+    import.meta.url,
+  )).then(() => {
+    phoneMicWorkletReady = true
+    return true
+  }).catch((err) => {
+    console.error('Load phone mic worklet failed:', err)
+    return false
+  }).finally(() => {
+    phoneMicWorkletLoading = null
+  })
+  return await phoneMicWorkletLoading
+}
+
+// 演唱开始时提前加载手机麦 Worklet，减少手机接入的第一帧延迟
+export const preloadPhoneMicWorklet = () => {
+  if (!ensureMicChain() || !audioContext || phoneMicWorkletReady) return
+  void loadPhoneMicWorklet(audioContext)
+}
+
+// 启动一部手机麦克风：创建 Worklet 节点并接到麦克风链输入端
+export const startPhoneMic = async(clientId: string): Promise<boolean> => {
+  if (!clientId) return false
+  if (remoteMicNodes.has(clientId)) return true
+  if (!ensureMicChain() || !audioContext || !micHPFNode) return false
+  const loaded = await loadPhoneMicWorklet(audioContext)
+  if (!loaded || !audioContext || !micHPFNode) return false
+  if (remoteMicNodes.has(clientId)) return true
+  const node = new AudioWorkletNode(audioContext, 'phone-mic-processor', {
+    numberOfInputs: 0,
+    numberOfOutputs: 1,
+    outputChannelCount: [1],
+  })
+  node.connect(micHPFNode)
+  remoteMicNodes.set(clientId, node)
+  applyMicGain()
+  if (ktvPitchEnabled) attachPitchDetect()
+  return true
+}
+
+export const stopPhoneMic = (clientId: string) => {
+  const node = remoteMicNodes.get(clientId)
+  if (!node) return
+  remoteMicNodes.delete(clientId)
+  try {
+    node.disconnect()
+  } catch {}
+}
+
+export const stopAllPhoneMics = () => {
+  for (const clientId of [...remoteMicNodes.keys()]) stopPhoneMic(clientId)
+}
+
+// 主进程转发的手机 PCM 帧推给对应 Worklet（拷贝成对齐缓冲后以 Transferable 方式传递）
+export const pushPhoneMicAudio = (clientId: string, sampleRate: number, pcm: ArrayBuffer | Uint8Array): boolean => {
+  const node = remoteMicNodes.get(clientId)
+  if (!node) return false
+  const source = pcm instanceof Uint8Array ? pcm : new Uint8Array(pcm)
+  const byteLength = source.byteLength - (source.byteLength % 2)
+  if (!byteLength) return false
+  const copy = new Uint8Array(byteLength)
+  copy.set(byteLength === source.byteLength ? source : source.subarray(0, byteLength))
+  try {
+    node.port.postMessage({ type: 'audio', sampleRate, samples: copy.buffer }, [copy.buffer])
+    return true
+  } catch {
+    return false
+  }
 }
 
 export const setMicDeviceId = (deviceId: string) => {
@@ -890,7 +999,7 @@ export const setKtvReverb = (preset: KtvReverbPreset) => {
   applyMicReverb()
 }
 
-// 退出 K歌：关闭麦克风并把伴奏音量/混响还原
+// 退出 K歌：关闭本地/手机麦克风并把伴奏音量/混响还原
 export const stopMic = () => {
   destroyMicChain()
   micMuted = false

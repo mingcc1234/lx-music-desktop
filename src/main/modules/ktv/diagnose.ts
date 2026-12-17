@@ -1,13 +1,15 @@
-import http from 'node:http'
+import https from 'node:https'
 import { getAddress } from '@common/utils/nodejs'
 import { request } from './bridge'
 
+// 自签证书不在系统信任列表里，自检时仅探测服务是否可达与证书能否建立连接
 const checkLanReachable = async(ip: string, port: string): Promise<boolean> => new Promise(resolve => {
-  const req = http.get({
+  const req = https.get({
     host: ip,
     port,
     path: '/ktv/api/health',
     timeout: 1500,
+    rejectUnauthorized: false,
   }, (res) => {
     res.resume()
     resolve(res.statusCode == 200)
@@ -88,9 +90,41 @@ export const diagnose = async(status: LX.Ktv.Status): Promise<LX.Ktv.DiagnoseRes
       id: 'reachable',
       label: '本机局域网连通性',
       status: reachable ? 'ok' : 'warn',
-      detail: reachable ? '通过局域网地址可以访问服务' : '通过局域网地址访问服务失败',
+      detail: reachable ? '通过局域网地址可以访问 HTTPS 服务' : '通过局域网地址访问 HTTPS 服务失败',
       suggestion: reachable ? undefined : '检查端口是否被其他程序占用，或重新开启服务',
     })
+  }
+
+  if (status.status) {
+    const hasCert = !!status.certFingerprint || !!status.caFingerprint
+    const isCustom = status.certMode === 'custom'
+    const expireText = status.certValidTo ? `，有效期至 ${new Date(status.certValidTo).toLocaleDateString()}` : ''
+    let detail = ''
+    if (!hasCert) detail = 'HTTPS 证书未生成'
+    else if (isCustom) detail = `自定义证书：${status.certSubject || '未知主题'}（颁发者 ${status.certIssuer || '未知'}${expireText}）`
+    else detail = `自签证书已就绪；手机首次当麦克风前需先打开 ${status.certUrl || '证书安装页'} 安装并信任 CA`
+    if (hasCert && status.certWarning) detail += `；提示：${status.certWarning}`
+    push({
+      id: 'https',
+      label: 'HTTPS 证书',
+      status: !hasCert ? 'error' : (status.certWarning ? 'warn' : 'ok'),
+      detail,
+      suggestion: !hasCert
+        ? '重新开启 K歌 服务以生成本地证书'
+        : status.certWarning
+          ? '检查「设置 → K歌 → HTTPS 证书」中的证书文件、公网域名或有效期'
+          : (isCustom ? undefined : '也可以改用带可信证书的公网域名并配置自定义证书，手机无需安装本地 CA'),
+    })
+    const publicHost = String(global.lx.appSetting['ktv.publicHost'] ?? '').trim()
+    if (publicHost && !/^https:\/\//i.test(publicHost)) {
+      push({
+        id: 'publicHostHttps',
+        label: '对外地址安全连接',
+        status: 'warn',
+        detail: '当前填写的对外地址不是 HTTPS，手机麦克风将无法使用',
+        suggestion: '将对外地址改为 https:// 开头的域名，或清空它改用局域网自签证书地址',
+      })
+    }
   }
 
   let bridgeOk = false

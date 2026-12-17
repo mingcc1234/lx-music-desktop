@@ -500,7 +500,7 @@
   "setting__ktv_port_tip": "请输入K歌服务端口",
   "setting__ktv_public_host": "对外域名/公网地址（可选）",
   "setting__ktv_public_host_tip": "如 https://ktv.example.com 或 ktv.example.com:23333",
-  "setting__ktv_public_host_hint": "留空时使用局域网地址。填写后，电视大屏与手机二维码都会使用该公网地址，需自行完成端口映射或反向代理（支持 https，WebSocket 会自动使用 wss）。",
+  "setting__ktv_public_host_hint": "留空时使用局域网地址。填写后，电视大屏与手机二维码都会使用该公网地址，需自行完成端口映射或反向代理（未写协议时默认按 https:// 处理，WebSocket 会自动使用 wss）。",
   "setting__ktv_max_per_member": "每人最多点歌数（可选）",
   "setting__ktv_max_per_member_tip": "0 表示不限制",
   "setting__ktv_max_per_member_hint": "设为大于 0 的整数后，每人最多同时点这么多首；超出时手机端会提示「替换自己最早点的一首」。默认 0（不限制）。",
