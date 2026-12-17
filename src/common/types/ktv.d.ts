@@ -246,6 +246,7 @@ declare namespace LX {
     | Action<'stemPrepare', { musicInfo: LX.Music.MusicInfo }>
     | Action<'stemRun', { musicInfo: LX.Music.MusicInfo, key: string, pcmPath: string, frames: number, sampleRate?: number }>
     | Action<'stemCheck', { musicInfos: LX.Music.MusicInfo[] }>
+    | Action<'stemCancel'>
     | Action<'cacheCheck', { musicInfos: LX.Music.MusicInfo[] }>
     | Action<'writeAudioCache', { musicInfo: LX.Music.MusicInfo, buffer: ArrayBuffer, mime: string }>
     | Action<'cachedAudioUrl', { musicInfo: LX.Music.MusicInfo }>

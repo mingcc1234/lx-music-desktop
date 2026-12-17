@@ -565,7 +565,7 @@ export default {
       void sendKtvAction('control', { action: 'vocalMode', value: next })
       if (next != 'original') {
         const musicInfo = nowPlaying.value?.musicInfo
-        if (musicInfo) void prepareKtvStems(musicInfo, true)
+        if (musicInfo) void prepareKtvStems(musicInfo, 0)
       }
     }
     const queueStem = (musicId) => {

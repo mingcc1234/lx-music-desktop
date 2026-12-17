@@ -20,7 +20,7 @@ const treeKill = require('tree-kill')
 const { debounce } = require('./utils')
 
 // 主进程改动后，等待这么久没有新的编译完成再重启 Electron（AI 连续改多个文件时避免频繁重启）
-const ELECTRON_RESTART_DELAY = 8000
+const ELECTRON_RESTART_DELAY = 15000
 
 let electronProcess = null
 let isRestartingElectron = false

@@ -60,10 +60,11 @@ export const loadCachedSongs = async(force = true): Promise<LX.Music.MusicInfo[]
       const revision = await sendKtvAction<number>('songsRevision')
       if (revision === cachedSongsRevision) return ktv.cachedSongs
     }
-    const result = await sendKtvAction<{ revision: number, list: LX.Music.MusicInfo[] }>('songs')
+    const result = await sendKtvAction<{ revision: number, list: LX.Music.MusicInfo[], favoriteIds?: string[] }>('songs')
     // eslint-disable-next-line require-atomic-updates
     cachedSongsRevision = Number(result?.revision) || 0
     ktv.cachedSongs = Array.isArray(result?.list) ? result.list : []
+    ktv.favoriteIds = Array.isArray(result?.favoriteIds) ? result.favoriteIds : []
   } catch {
     if (force) ktv.cachedSongs = []
   }

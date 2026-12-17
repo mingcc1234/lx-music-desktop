@@ -54,9 +54,13 @@ export const ktvIdleStem = reactive<{
   message: '',
 })
 
+// 后台空闲缓存/分轨任务优先级：当前歌曲 0 > 下一首 1 > 其余已点按顺序 > 后台任务
+export const KTV_BACKGROUND_PRIORITY = 1000
+const CANCEL_ERROR = '__ktv_task_canceled__'
+
 const cacheBySongId = new Map<string, KtvStemInfo>()
 const keyToSongId = new Map<string, string>()
-const pendingById = new Map<string, Promise<KtvStemInfo | null>>()
+const pendingTasks = new Map<string, PendingTask>()
 const checkingIds = new Set<string>()
 
 let lastReportedStemJson = ''
@@ -249,6 +253,7 @@ const fetchOnlineAudio = async(
   try {
     return await request(false)
   } catch (err: any) {
+    if (err?.message === CANCEL_ERROR) throw err
     console.warn('KTV audio fetch failed, retry with refreshed url:', err?.message ?? err)
     return await request(true)
   }
@@ -275,18 +280,24 @@ const fetchStemAudio = async(musicInfo: LX.Music.MusicInfo): Promise<ArrayBuffer
 }
 
 // 把原曲音频缓存到统一缓存目录（按歌名-歌手文件夹），供离线播放与分轨复用
-export const cacheKtvSongAudio = async(musicInfo: LX.Music.MusicInfo): Promise<boolean> => {
+export const cacheKtvSongAudio = async(
+  musicInfo: LX.Music.MusicInfo,
+  shouldCancel?: () => boolean,
+): Promise<boolean> => {
   const songId = musicInfo.id
+  const canceled = () => shouldCancel?.() === true
   setSongStatus(songId, { status: 'caching', progress: 0, message: '' })
   try {
     const plainInfo = toPlainMusicInfo(musicInfo)
     let lastProgressAt = 0
     const { buffer, mime } = await fetchOnlineAudio(plainInfo, (progress) => {
+      if (canceled()) throw new Error(CANCEL_ERROR)
       const now = Date.now()
       if (progress < 1 && now - lastProgressAt < 150) return
       lastProgressAt = now
       setSongStatus(songId, { status: 'caching', progress, message: '' })
     })
+    if (canceled()) throw new Error(CANCEL_ERROR)
     const result = await sendKtvAction<{ ok: boolean, message: string }, {
       musicInfo: LX.Music.MusicInfo
       buffer: ArrayBuffer
@@ -300,33 +311,50 @@ export const cacheKtvSongAudio = async(musicInfo: LX.Music.MusicInfo): Promise<b
     ktvStems.audioReadyBySongId[songId] = true
     return true
   } catch (err: any) {
+    if (canceled() || err?.message === CANCEL_ERROR) {
+      setSongStatus(songId, { status: 'idle', progress: 0, message: '' })
+      return false
+    }
     console.error('Cache KTV song audio failed:', err)
     setSongStatus(songId, { status: 'error', progress: 0, message: err?.message ?? '音频缓存失败' })
     return false
   }
 }
 
-const doPrepare = async(musicInfo: LX.Music.MusicInfo): Promise<KtvStemInfo | null> => {
+const doPrepare = async(
+  musicInfo: LX.Music.MusicInfo,
+  shouldCancel?: () => boolean,
+): Promise<KtvStemInfo | null> => {
   const songId = musicInfo.id
+  const canceled = () => shouldCancel?.() === true
+  const checkCanceled = () => {
+    if (canceled()) throw new Error(CANCEL_ERROR)
+  }
   let pcmPath = ''
+  let stemKey = ''
   setSongStatus(songId, { status: 'preparing', progress: 0, message: '' })
   try {
     const plainInfo = toPlainMusicInfo(musicInfo)
     const prepared = await sendKtvAction<LX.Ktv.StemPrepareResult, { musicInfo: LX.Music.MusicInfo }>('stemPrepare', { musicInfo: plainInfo })
+    stemKey = prepared.key
     keyToSongId.set(prepared.key, songId)
     if (prepared.status == 'ready') {
       const info = toStemInfo(prepared)
       setSongStatus(songId, { status: 'ready', progress: 1, message: '' })
       return info
     }
+    checkCanceled()
     pcmPath = prepared.pcmPath
     setSongStatus(songId, { status: 'decoding', progress: 0 })
     const arrayBuffer = await fetchStemAudio(plainInfo)
+    checkCanceled()
     const offline = new OfflineAudioContext(2, 44100, 44100)
     const audioBuffer = await offline.decodeAudioData(arrayBuffer)
+    checkCanceled()
     const frames = audioBuffer.length
     if (!frames) throw new Error('音频解码失败')
     await writePcmFile(pcmPath, audioBuffer)
+    checkCanceled()
     setSongStatus(songId, { status: 'processing', progress: 0 })
     const ready = await sendKtvAction<LX.Ktv.StemReadyResult, {
       musicInfo: LX.Music.MusicInfo
@@ -350,6 +378,11 @@ const doPrepare = async(musicInfo: LX.Music.MusicInfo): Promise<KtvStemInfo | nu
         fs.rmSync(pcmPath, { force: true })
       } catch {}
     }
+    if (canceled() || err?.message === CANCEL_ERROR || err?.message === '分轨任务已取消') {
+      if (stemKey && keyToSongId.get(stemKey) === songId) keyToSongId.delete(stemKey)
+      setSongStatus(songId, { status: 'idle', progress: 0, message: '' })
+      return null
+    }
     console.error('Prepare KTV stems failed:', err)
     setSongStatus(songId, { status: 'error', progress: 0, message: err?.message ?? '分轨处理失败' })
     return null
@@ -368,11 +401,35 @@ const maybeActivateForCurrentSong = (musicInfo: LX.Music.MusicInfo, info: KtvSte
 
 interface PendingTask {
   musicInfo: LX.Music.MusicInfo
+  priority: number
+  cancelled: boolean
+  promise: Promise<KtvStemInfo | null>
   resolve: (info: KtvStemInfo | null) => void
 }
 
 const queue: PendingTask[] = []
 let running = false
+let runningTask: PendingTask | null = null
+
+const insertPendingTask = (task: PendingTask) => {
+  let index = queue.length
+  for (let i = 0; i < queue.length; i++) {
+    if (queue[i].priority > task.priority) {
+      index = i
+      break
+    }
+  }
+  queue.splice(index, 0, task)
+}
+
+const cancelTaskIfBackground = (task: PendingTask, incomingPriority: number) => {
+  if (task.cancelled) return
+  if (task.priority < KTV_BACKGROUND_PRIORITY) return
+  if (incomingPriority >= KTV_BACKGROUND_PRIORITY) return
+  task.cancelled = true
+  // 主进程 worker 若正在分轨则立即终止，让高优先级歌曲尽快开始
+  void sendKtvAction('stemCancel').catch(() => {})
+}
 
 const pump = async() => {
   if (running) return
@@ -380,18 +437,48 @@ const pump = async() => {
   while (queue.length) {
     const task = queue.shift()
     if (!task) continue
+    runningTask = task
     const songId = task.musicInfo.id
+    const isBackground = task.priority >= KTV_BACKGROUND_PRIORITY
+    if (isBackground && !task.cancelled) {
+      ktvIdleStem.active = true
+      ktvIdleStem.currentId = songId
+      ktvIdleStem.currentName = task.musicInfo.name || ''
+      ktvIdleStem.currentSinger = task.musicInfo.singer || ''
+      ktvIdleStem.status = ''
+      ktvIdleStem.percent = 0
+      ktvIdleStem.message = ''
+    }
+    const shouldCancel = () => task.cancelled
     let info: KtvStemInfo | null = null
-    try {
-      info = await doPrepare(task.musicInfo)
-    } catch (err) {
-      info = null
+    // 所有任务先确保原曲已缓存，再分轨；后台任务可被当前/下一首高优先级任务打断
+    if (!task.cancelled && ktvStems.audioReadyBySongId[songId] !== true) {
+      await cacheKtvSongAudio(task.musicInfo, shouldCancel).catch(() => false)
     }
-    if (info) {
-      cacheBySongId.set(songId, info)
-      maybeActivateForCurrentSong(task.musicInfo, info)
+    if (!task.cancelled) {
+      const existingCached = cacheBySongId.get(songId)
+      if (existingCached) {
+        info = existingCached
+      } else {
+        info = await doPrepare(task.musicInfo, shouldCancel).catch(() => null)
+        if (info) cacheBySongId.set(songId, info)
+      }
     }
-    pendingById.delete(songId)
+    if (task.cancelled && !info) {
+      setSongStatus(songId, { status: 'idle', progress: 0, message: '' })
+    }
+    if (isBackground && ktvIdleStem.currentId == songId) {
+      ktvIdleStem.active = false
+      ktvIdleStem.currentId = ''
+      ktvIdleStem.currentName = ''
+      ktvIdleStem.currentSinger = ''
+      ktvIdleStem.status = ''
+      ktvIdleStem.percent = 0
+      ktvIdleStem.message = ''
+    }
+    if (info) maybeActivateForCurrentSong(task.musicInfo, info)
+    runningTask = null
+    if (pendingTasks.get(songId) === task) pendingTasks.delete(songId)
     task.resolve(info)
   }
   running = false
@@ -424,30 +511,59 @@ export const resetKtvStemCacheState = () => {
   reportKtvStemProgress()
 }
 
-// 请求准备分轨（去重 + 串行处理）；priority=true 时插到队首
-export const prepareKtvStems = async(musicInfo: LX.Music.MusicInfo | null | undefined, priority = false): Promise<KtvStemInfo | null> => {
+// 请求缓存并准备分轨（去重 + 按优先级串行处理）
+// priority 数值越小优先级越高：当前歌曲 0 > 下一首 1 > 其余已点按顺序 > 后台空闲任务 1000
+export const prepareKtvStems = async(
+  musicInfo: LX.Music.MusicInfo | null | undefined,
+  priority: boolean | number = false,
+): Promise<KtvStemInfo | null> => {
   if (!musicInfo?.id) return null
   const songId = musicInfo.id
+  const numericPriority = typeof priority == 'number' ? priority : (priority ? 0 : 2)
   const cached = cacheBySongId.get(songId)
-  if (cached) {
+  if (cached && ktvStems.audioReadyBySongId[songId] === true) {
     ktvStems.readyBySongId[songId] = true
     return cached
   }
-  const existing = pendingById.get(songId)
-  if (existing) return await existing
+  const existing = pendingTasks.get(songId)
+  if (existing) {
+    if (runningTask === existing) {
+      if (existing.priority >= KTV_BACKGROUND_PRIORITY && numericPriority < KTV_BACKGROUND_PRIORITY) {
+        // 正在跑的后台低优先级任务被高优先级同曲目打断：取消旧任务并新建高优先级任务
+        cancelTaskIfBackground(existing, numericPriority)
+        existing.priority = numericPriority
+        pendingTasks.delete(songId)
+      } else {
+        existing.priority = numericPriority
+        return await existing.promise
+      }
+    } else {
+      if (existing.priority !== numericPriority) {
+        const index = queue.indexOf(existing)
+        if (index >= 0) queue.splice(index, 1)
+        existing.priority = numericPriority
+        insertPendingTask(existing)
+      }
+      return await existing.promise
+    }
+  } else if (runningTask) {
+    cancelTaskIfBackground(runningTask, numericPriority)
+  }
   let resolveFn!: (info: KtvStemInfo | null) => void
   const promise = new Promise<KtvStemInfo | null>((resolve) => {
     resolveFn = resolve
   })
-  pendingById.set(songId, promise)
   const task: PendingTask = {
     musicInfo,
+    priority: numericPriority,
+    cancelled: false,
+    promise,
     resolve: (info) => {
       resolveFn(info)
     },
   }
-  if (priority) queue.unshift(task)
-  else queue.push(task)
+  pendingTasks.set(songId, task)
+  insertPendingTask(task)
   void pump()
   return await promise
 }

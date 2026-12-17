@@ -34,7 +34,11 @@ export default () => {
       case 'songs': {
         // 先取列表（会顺带加载持久化收藏），再取版本号，避免首次返回的版本号落后
         const list = songs.getAll()
-        return { revision: songs.getRevision(), list }
+        return {
+          revision: songs.getRevision(),
+          list,
+          favoriteIds: songs.getFavorites().map(item => item.id),
+        }
       }
       case 'songsRevision':
         return songs.getRevision()
@@ -94,6 +98,9 @@ export default () => {
         return await stems.run(params.data)
       case 'stemCheck':
         return stems.checkCachedStems(params.data.musicInfos)
+      case 'stemCancel':
+        stems.cancelActive()
+        return { ok: true }
       case 'cacheCheck':
         return stems.getCacheStatus(params.data.musicInfos)
       case 'writeAudioCache':

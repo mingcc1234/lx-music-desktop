@@ -981,6 +981,11 @@ export const getCachedAudioUrl = (musicInfo: LX.Music.MusicInfo | null | undefin
   return `http://127.0.0.1:${serverPort}/ktv/cache-audio/${createStemKey(musicInfo)}`
 }
 
+// 取消当前正在运行的分轨任务（用于高优先级唱段打断空闲低优先级分轨）
+export const cancelActive = () => {
+  if (workerJob) resetWorker(new Error('分轨任务已取消'))
+}
+
 export const reset = () => {
   const pending = queuedJobs.splice(0)
   for (const job of pending) job.reject(new Error('分轨任务已取消'))

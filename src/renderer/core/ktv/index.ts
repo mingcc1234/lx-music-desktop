@@ -7,7 +7,7 @@ import { ktv } from '@renderer/store/ktv'
 import { playMusicInfo, isPlay } from '@renderer/store/player/state'
 import { onKtvRequest, onKtvStem, sendKtvResponse, sendKtvEnded, sendKtvAction } from '@renderer/utils/ipc'
 import { startScoring, pushPitchFrame, finishScoring, isScoringActive } from './scoring'
-import { activateReadyKtvStems, cacheKtvSongAudio, checkStemReady, getCachedAudioUrl, handleKtvStemEvent, ktvIdleStem, ktvStems, prepareKtvStems, reportKtvStemProgress } from './stems'
+import { activateReadyKtvStems, checkStemReady, getCachedAudioUrl, handleKtvStemEvent, KTV_BACKGROUND_PRIORITY, ktvStems, prepareKtvStems, reportKtvStemProgress } from './stems'
 import { searchMusic, getHotSongs, loadCachedSongs } from './catalog'
 
 // 频谱下发档位数与频率（约 10Hz）
@@ -190,12 +190,12 @@ export default () => {
     syncKtvAudioChain()
   })
 
-  // 新歌开始演唱时优先准备当前歌曲分轨；已点队列所有歌曲依次提前分轨
+  // 优先级：当前歌曲 0 > 下一首 1 > 其余已点按队列顺序 > 后台空闲任务
   watch(() => ktv.session?.nowPlaying?.queueId, (queueId) => {
     reportKtvStemProgress()
     if (!queueId || !appSetting['ktv.enable']) return
     const musicInfo = ktv.session?.nowPlaying?.musicInfo
-    if (musicInfo) void prepareKtvStems(musicInfo, true)
+    if (musicInfo) void prepareKtvStems(musicInfo, 0)
   })
   watch(() => {
     const queue = ktv.session?.queue
@@ -203,10 +203,11 @@ export default () => {
   }, (queueIds) => {
     reportKtvStemProgress()
     if (!queueIds || !appSetting['ktv.enable']) return
+    void loadCachedSongs(false)
     const queue = ktv.session?.queue ?? []
-    for (const item of queue) {
-      if (item?.musicInfo) void prepareKtvStems(item.musicInfo, false)
-    }
+    queue.forEach((item, index) => {
+      if (item?.musicInfo) void prepareKtvStems(item.musicInfo, 1 + index)
+    })
   })
 
   // 仅 KTV 有正在演唱的歌曲时打开麦克风，空闲/普通播放时释放设备，避免环境声混入正常听歌
@@ -260,16 +261,16 @@ export default () => {
     else finishScoring()
   })
   syncScoring()
-  // 开启 K歌时如果已有待唱歌曲，补一次分轨准备
+  // 开启 K歌时如果已有待唱歌曲，按当前 → 下一首 → 其余已点顺序补一次缓存/分轨准备
   watch(() => appSetting['ktv.enable'], (enable) => {
     reportKtvStemProgress()
     if (!enable) return
     const musicInfo = ktv.session?.nowPlaying?.musicInfo
-    if (musicInfo) void prepareKtvStems(musicInfo, true)
+    if (musicInfo) void prepareKtvStems(musicInfo, 0)
     const queue = ktv.session?.queue ?? []
-    for (const item of queue) {
-      if (item?.musicInfo) void prepareKtvStems(item.musicInfo, false)
-    }
+    queue.forEach((item, index) => {
+      if (item?.musicInfo) void prepareKtvStems(item.musicInfo, 1 + index)
+    })
   })
 
   // 空闲时自动为已缓存的歌生成伴奏分轨，方便下次点歌直接切伴奏
@@ -323,33 +324,33 @@ const runIdleStemTask = async() => {
     const list = await loadCachedSongs(false)
     if (list.length) {
       await checkStemReady(list)
-      const next = list.find(item => {
+      const favoriteIndex = new Map<string, number>()
+      for (let i = 0; i < ktv.favoriteIds.length; i++) favoriteIndex.set(ktv.favoriteIds[i], i)
+      const candidates = list.filter(item => {
         if (!item?.id || idleStemFailed.has(item.id)) return false
         return ktvStems.audioReadyBySongId[item.id] !== true || ktvStems.readyBySongId[item.id] !== true
       })
+      // 非收藏（点过的历史歌曲）在前，收藏列表排在最后，收藏内部保持收藏顺序
+      candidates.sort((a, b) => {
+        const aFav = favoriteIndex.has(a.id)
+        const bFav = favoriteIndex.has(b.id)
+        if (aFav !== bFav) return aFav ? 1 : -1
+        if (aFav) return (favoriteIndex.get(a.id) ?? 0) - (favoriteIndex.get(b.id) ?? 0)
+        return 0
+      })
+      const next = candidates[0]
       if (next) {
         hasWork = true
-        ktvIdleStem.active = true
-        ktvIdleStem.currentId = next.id
-        ktvIdleStem.currentName = next.name || ''
-        ktvIdleStem.currentSinger = next.singer || ''
-        ktvIdleStem.status = ''
-        ktvIdleStem.percent = 0
-        ktvIdleStem.message = ''
-        let ok = true
-        // 先缓存原曲音频，再基于缓存音频生成伴奏分轨
-        if (ktvStems.audioReadyBySongId[next.id] !== true) {
-          ok = await cacheKtvSongAudio(next)
-          if (!ok) idleStemFailed.add(next.id)
+        const info = await prepareKtvStems(next, KTV_BACKGROUND_PRIORITY)
+        if (!isKtvIdle() && !info) {
+          // 被当前歌曲/队列高优先级任务打断，不计入失败，稍后空闲再继续
+          processed = false
+        } else if (!info || ktvStems.audioReadyBySongId[next.id] !== true) {
+          idleStemFailed.add(next.id)
+          processed = false
+        } else {
+          processed = true
         }
-        if (ok && ktvStems.readyBySongId[next.id] !== true) {
-          const info = await prepareKtvStems(next, false)
-          if (!info) {
-            ok = false
-            idleStemFailed.add(next.id)
-          }
-        }
-        processed = ok
       }
     }
   } catch (err) {
@@ -357,13 +358,6 @@ const runIdleStemTask = async() => {
   } finally {
     // eslint-disable-next-line require-atomic-updates
     idleStemRunning = false
-    ktvIdleStem.active = false
-    ktvIdleStem.currentId = ''
-    ktvIdleStem.currentName = ''
-    ktvIdleStem.currentSinger = ''
-    ktvIdleStem.status = ''
-    ktvIdleStem.percent = 0
-    ktvIdleStem.message = ''
   }
   if (!isKtvIdle()) return
   scheduleIdleStem(processed || hasWork ? IDLE_STEM_NEXT_DELAY : IDLE_STEM_INTERVAL)
