@@ -151,6 +151,13 @@ const modules = {
     download_list_remove: 'download_list_remove',
     download_list_clear: 'download_list_clear',
   },
+  ktv: {
+    action: 'action',
+    request: 'request',
+    response: 'response',
+    ended: 'ended',
+    status: 'status',
+  },
   winLyric: {
     close: 'close',
     set_config: 'set_config',
@@ -191,5 +198,6 @@ export const CMMON_EVENT_NAME = modules.common
 export const PLAYER_EVENT_NAME = modules.player
 export const DISLIKE_EVENT_NAME = modules.dislike
 export const WIN_MAIN_RENDERER_EVENT_NAME = modules.winMain
+export const KTV_RENDERER_EVENT_NAME = modules.ktv
 export const WIN_LYRIC_RENDERER_EVENT_NAME = modules.winLyric
 export const HOTKEY_RENDERER_EVENT_NAME = modules.hotKey

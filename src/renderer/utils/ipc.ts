@@ -1,5 +1,5 @@
 import { rendererSend, rendererInvoke, rendererOn, rendererOff } from '@common/rendererIpc'
-import { HOTKEY_RENDERER_EVENT_NAME, WIN_MAIN_RENDERER_EVENT_NAME, CMMON_EVENT_NAME } from '@common/ipcNames'
+import { HOTKEY_RENDERER_EVENT_NAME, WIN_MAIN_RENDERER_EVENT_NAME, CMMON_EVENT_NAME, KTV_RENDERER_EVENT_NAME } from '@common/ipcNames'
 import { type ProgressInfo, type UpdateDownloadedEvent, type UpdateInfo } from 'electron-updater'
 import { markRaw } from '@common/utils/vueTools'
 import * as hotKeys from '@common/hotKey'
@@ -852,4 +852,28 @@ export const downloadTasksRemove = async(ids: string[]) => {
 }
 export const downloadListClear = async() => {
   return rendererInvoke(WIN_MAIN_RENDERER_EVENT_NAME.download_list_clear)
+}
+
+// 主进程 K歌 服务操作
+export const sendKtvAction = async<V = any, D = undefined>(action: LX.Ktv.Actions['action'], data?: D): Promise<V> => {
+  return rendererInvoke<any, V>(KTV_RENDERER_EVENT_NAME.action, data === undefined ? { action } : { action, data })
+}
+// 主进程 → 渲染进程的 K歌 bridge 请求
+export const onKtvRequest = (listener: LX.IpcRendererEventListenerParams<LX.Ktv.BridgeRequest>): RemoveListener => {
+  rendererOn(KTV_RENDERER_EVENT_NAME.request, listener)
+  return () => {
+    rendererOff(KTV_RENDERER_EVENT_NAME.request, listener)
+  }
+}
+export const sendKtvResponse = async(response: LX.Ktv.BridgeResponse) => {
+  await rendererInvoke(KTV_RENDERER_EVENT_NAME.response, response)
+}
+export const sendKtvEnded = () => {
+  rendererSend(KTV_RENDERER_EVENT_NAME.ended)
+}
+export const onKtvStatus = (listener: LX.IpcRendererEventListenerParams<LX.Ktv.SessionSnapshot>): RemoveListener => {
+  rendererOn(KTV_RENDERER_EVENT_NAME.status, listener)
+  return () => {
+    rendererOff(KTV_RENDERER_EVENT_NAME.status, listener)
+  }
 }

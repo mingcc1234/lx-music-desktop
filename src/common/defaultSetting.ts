@@ -149,6 +149,11 @@ const defaultSetting: LX.AppSetting = {
   'openAPI.port': '23330',
   'openAPI.bindLan': false,
 
+  'ktv.enable': false,
+  'ktv.port': '23333',
+  'ktv.bindLan': true,
+  'ktv.requireInvite': false,
+
   // 'theme.id': 'blue_plus',
   'theme.id': 'green',
   'theme.lightId': 'green',

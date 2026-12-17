@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#08090f" />
+    <meta name="color-scheme" content="dark" />
+    <title>家庭K歌 · 电视大屏</title>
+    <link rel="stylesheet" href="./screen.css" />
+  </head>
+  <body>
+    <section class="stage" id="stage">
+      <header class="stage__top">
+        <div class="stage__brand">
+          <span class="stage__logo" aria-hidden="true">♪</span>
+          <span class="stage__name">家庭K歌</span>
+        </div>
+        <div class="stage__host">
+          <span class="stage__dot" aria-hidden="true"></span>
+          <span id="host-name">家庭K歌</span>
+        </div>
+        <div class="stage__clock" id="clock">--:--</div>
+      </header>
+
+      <main class="stage__main">
+        <aside class="now">
+          <div class="now__cover" id="now-cover"><span class="now__note">♪</span></div>
+          <p class="now__state">
+            <span class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+            <span id="now-state">等待点歌</span>
+          </p>
+          <h1 class="now__title" id="now-title">今晚的家庭演唱会</h1>
+          <p class="now__meta" id="now-meta">手机扫码，点一首歌热热场子</p>
+          <div class="now__bar"><i id="now-progress"></i></div>
+          <div class="now__time"><span id="now-cur">00:00</span><span id="now-dur">00:00</span></div>
+        </aside>
+
+        <section class="lyrics" id="lyrics-wrap" aria-live="polite">
+          <div class="lyrics__list" id="lyrics"></div>
+          <p class="lyrics__empty" id="lyrics-empty">搜索并点歌后，这里会显示逐字歌词</p>
+        </section>
+
+        <aside class="side">
+          <div class="next">
+            <p class="next__label">下一首</p>
+            <p class="next__title" id="next-title">还没有人点歌</p>
+            <p class="next__meta" id="next-meta"></p>
+          </div>
+          <div class="queue">
+            <p class="queue__label">已点队列 <span class="queue__count" id="queue-count">0</span></p>
+            <ol class="queue__list" id="queue-list"></ol>
+            <p class="queue__empty" id="queue-empty">队列是空的，快来点歌吧</p>
+          </div>
+        </aside>
+      </main>
+
+      <footer class="stage__foot">
+        <span>手机和电脑连同一个 Wi-Fi · 打开点歌页就能点歌</span>
+      </footer>
+    </section>
+
+    <section class="qr-overlay" id="qr-overlay" hidden>
+      <div class="qr-card">
+        <p class="qr-card__title">扫码点歌</p>
+        <img class="qr-card__img" id="qr-img" alt="点歌二维码" />
+        <p class="qr-card__url" id="qr-url"></p>
+        <p class="qr-card__tip">打开手机相机扫一扫 · 输入昵称即可点歌</p>
+      </div>
+    </section>
+
+    <script src="./screen.js"></script>
+  </body>
+</html>

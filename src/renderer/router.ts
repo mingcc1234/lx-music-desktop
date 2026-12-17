@@ -55,6 +55,14 @@ const router = createRouter({
       },
     },
     {
+      path: '/ktv',
+      name: 'Ktv',
+      component: require('./views/KTV/index.vue').default,
+      meta: {
+        name: 'Ktv',
+      },
+    },
+    {
       path: '/setting',
       name: 'Setting',
       component: require('./views/Setting/index.vue').default,

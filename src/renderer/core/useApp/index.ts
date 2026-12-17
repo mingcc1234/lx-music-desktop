@@ -5,6 +5,8 @@ import { appSetting } from '@renderer/store/setting'
 
 import useSync from './useSync'
 import useOpenAPI from './useOpenAPI'
+import useKtv from './useKtv'
+import initKtvBridge from '@renderer/core/ktv'
 import useStatusbarLyric from './useStatusbarLyric'
 import useUpdate from './useUpdate'
 import useDataInit from './useDataInit'
@@ -28,6 +30,8 @@ export default () => {
   const router = useRouter()
   const initSyncService = useSync()
   const initOpenAPI = useOpenAPI()
+  const initKtvService = useKtv()
+  initKtvBridge()
   const initStatusbarLyric = useStatusbarLyric()
   useEventListener()
   const initPlayer = usePlayer()
@@ -67,6 +71,7 @@ export default () => {
       void initDeeplink(envParams)
       void initSyncService()
       void initOpenAPI()
+      void initKtvService()
       void initStatusbarLyric()
       sendInited()
 

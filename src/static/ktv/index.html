@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+    <meta name="theme-color" content="#08090f" />
+    <meta name="color-scheme" content="dark" />
+    <title>家庭K歌 · 手机点歌</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <section id="join-view" class="join" hidden>
+      <div class="join__inner">
+        <div class="brand">
+          <span class="brand__logo" aria-hidden="true">♪</span>
+          <div class="brand__text">
+            <p class="brand__title">家庭K歌</p>
+            <p class="brand__sub">一台电脑 · 全家开唱</p>
+          </div>
+        </div>
+
+        <h1 class="join__headline">点亮今晚的<br /><em>家庭演唱会</em></h1>
+        <p class="join__desc">手机和电脑连同一个 Wi-Fi，打开这个地址就能点歌。留个昵称，家人就知道是谁点的。</p>
+
+        <form id="join-form" class="join__form">
+          <label class="field" for="nickname-input">
+            <span class="field__label">我的昵称</span>
+            <input
+              id="nickname-input"
+              class="input"
+              maxlength="12"
+              autocomplete="nickname"
+              enterkeyhint="go"
+              placeholder="例如：爸爸、朵朵"
+            />
+          </label>
+          <button id="join-btn" class="btn btn--primary btn--block" type="submit">进入点歌</button>
+        </form>
+        <p id="join-error" class="error" role="status"></p>
+        <p class="join__hint">下次用这台手机打开同一地址会直接进入；想换人唱，点右上角「切换昵称」。</p>
+      </div>
+    </section>
+
+    <section id="main-view" class="main" hidden>
+      <header class="room">
+        <div class="room__left">
+          <span class="room__dot" aria-hidden="true"></span>
+          <div class="room__text">
+            <p class="room__host" id="host-name">家庭K歌</p>
+            <p class="room__me" id="my-nickname">我是家人</p>
+          </div>
+        </div>
+        <button id="leave-btn" class="chip" type="button">切换昵称</button>
+      </header>
+
+      <section class="hero" id="hero">
+        <div class="hero__cover" id="hero-cover"><span class="hero__note">♪</span></div>
+        <div class="hero__info">
+          <p class="hero__state">
+            <span class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+            <span id="hero-state">等待点歌</span>
+          </p>
+          <p class="hero__song" id="hero-song">还没有人唱歌</p>
+          <p class="hero__meta" id="hero-meta">点一首歌，热热场子</p>
+          <p class="hero__next" id="hero-next" hidden></p>
+          <div class="hero__bar"><div class="hero__bar-inner" id="hero-progress"></div></div>
+          <div class="hero__time"><span id="hero-cur">00:00</span><span id="hero-dur">00:00</span></div>
+        </div>
+      </section>
+
+      <nav class="tabs" role="tablist" aria-label="点歌、队列、已唱与收藏">
+        <button id="tab-search" class="tab is-active" type="button" role="tab" data-tab="search">点歌</button>
+        <button id="tab-queue" class="tab" type="button" role="tab" data-tab="queue">
+          已点<em class="tab__badge" id="queue-badge">0</em>
+        </button>
+        <button id="tab-history" class="tab" type="button" role="tab" data-tab="history">已唱</button>
+        <button id="tab-fav" class="tab" type="button" role="tab" data-tab="favorite">收藏</button>
+      </nav>
+
+      <section id="panel-search" class="panel" role="tabpanel" aria-label="点歌">
+        <form id="search-form" class="search" role="search">
+          <svg class="search__icon" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.8" />
+            <path d="M16 16l4 4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+          </svg>
+          <input
+            id="search-input"
+            class="search__input"
+            type="search"
+            placeholder="搜索歌名 / 歌手"
+            autocomplete="off"
+            enterkeyhint="search"
+          />
+          <button id="search-btn" class="search__submit" type="submit">搜索</button>
+        </form>
+
+        <div class="quick" id="quick-keywords">
+          <button type="button" class="chip chip--quick" data-keyword="经典老歌">经典老歌</button>
+          <button type="button" class="chip chip--quick" data-keyword="流行热歌">流行热歌</button>
+          <button type="button" class="chip chip--quick" data-keyword="情歌对唱">情歌对唱</button>
+          <button type="button" class="chip chip--quick" data-keyword="粤语金曲">粤语金曲</button>
+          <button type="button" class="chip chip--quick" data-keyword="儿歌">儿歌</button>
+        </div>
+
+        <p class="list-hint" id="search-status">输入歌名或歌手，找到喜欢的就点一首</p>
+        <div id="search-intro" class="empty">
+          <span class="empty__icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="9" y="2.5" width="6" height="11" rx="3" />
+              <path d="M5.5 11.5a6.5 6.5 0 0013 0M12 18v3M9 21h6" />
+            </svg>
+          </span>
+          <p class="empty__text">点歌台已准备好<br />搜索歌名或歌手，或点上面的热门标签</p>
+        </div>
+        <div id="results" class="list"></div>
+      </section>
+
+      <section id="panel-queue" class="panel" role="tabpanel" aria-label="已点队列" hidden>
+        <div class="list-head">
+          <span class="list-head__title">已点队列</span>
+          <span class="list-head__count" id="queue-count">0 首</span>
+          <button id="btn-clear-queue" class="chip chip--danger" type="button" hidden>清空队列</button>
+        </div>
+        <div id="queue" class="list"></div>
+      </section>
+
+      <section id="panel-history" class="panel" role="tabpanel" aria-label="已唱历史" hidden>
+        <div class="list-head">
+          <span class="list-head__title">已唱历史</span>
+          <span class="list-head__count">最近 20 首</span>
+        </div>
+        <p class="list-hint">想再唱一遍？点右侧「再来一次」直接回到队列。</p>
+        <div id="history" class="list"></div>
+      </section>
+
+      <section id="panel-favorite" class="panel" role="tabpanel" aria-label="我的收藏" hidden>
+        <div class="list-head">
+          <span class="list-head__title">我的收藏</span>
+          <span class="list-head__count" id="favorite-count">0 首</span>
+        </div>
+        <p class="list-hint">搜索时点歌曲右边的星标即可收藏，一键就能点歌。</p>
+        <div id="favorites" class="list"></div>
+      </section>
+    </section>
+
+    <footer id="remote-dock" class="dock" hidden>
+      <div class="dock__inner">
+        <div class="dock__now">
+          <span class="dock__cover" id="mini-cover"><span>♪</span></span>
+          <span class="dock__text">
+            <span class="dock__title" id="mini-title">暂无歌曲</span>
+            <span class="dock__sub" id="mini-sub">等待点歌</span>
+          </span>
+        </div>
+        <div class="dock__actions">
+          <button id="btn-toggle" class="icon-btn" type="button" data-control="toggle" aria-label="播放或暂停">
+            <svg class="ico ico--play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5l11 6.5-11 6.5z" /></svg>
+            <svg class="ico ico--pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5h3v14H8zM13 5h3v14h-3z" /></svg>
+          </button>
+          <button id="btn-next" class="icon-btn" type="button" data-control="next" aria-label="切歌">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5.5l9 6.5-9 6.5zM17 5h2v14h-2z" /></svg>
+          </button>
+          <button id="btn-remote" class="icon-btn icon-btn--remote" type="button" aria-label="展开遥控">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M6 14l6-5 6 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+        </div>
+      </div>
+    </footer>
+
+    <div class="sheet-mask" id="sheet-mask" hidden></div>
+    <section class="sheet" id="control-sheet" hidden aria-label="播放遥控">
+      <div class="sheet__handle" aria-hidden="true"></div>
+      <div class="sheet__head">
+        <div class="sheet__song-box">
+          <p class="sheet__song" id="sheet-song">暂无歌曲</p>
+          <p class="sheet__singer" id="sheet-singer">等待点歌</p>
+        </div>
+        <button id="sheet-close" class="chip" type="button">收起</button>
+      </div>
+
+      <div class="seek">
+        <span class="seek__time" id="seek-cur">00:00</span>
+        <input id="seek-input" class="range" type="range" min="0" max="100" value="0" step="1" aria-label="播放进度" />
+        <span class="seek__time" id="seek-dur">00:00</span>
+      </div>
+
+      <div class="sheet__controls">
+        <button class="pill" type="button" data-control="seek-back">后退10秒</button>
+        <button id="sheet-toggle" class="pill pill--primary" type="button" data-control="toggle">播放</button>
+        <button class="pill" type="button" data-control="replay">重唱</button>
+        <button class="pill" type="button" data-control="next">切歌</button>
+      </div>
+
+      <div class="volume">
+        <svg class="volume__icon" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M4 9h4l5-4v14l-5-4H4z" />
+          <path d="M16 9.5a4 4 0 010 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+        </svg>
+        <input id="volume-input" class="range" type="range" min="0" max="100" step="1" aria-label="音量" />
+        <span class="volume__val" id="volume-val">100</span>
+      </div>
+    </section>
+
+    <div id="toast" class="toast" hidden role="status"></div>
+
+    <script src="./app.js"></script>
+  </body>
+</html>

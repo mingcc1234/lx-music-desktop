@@ -682,6 +682,26 @@ declare global {
       'openAPI.bindLan': boolean
 
       /**
+       * 是否启用K歌服务
+       */
+      'ktv.enable': boolean
+
+      /**
+       * K歌服务端口号
+       */
+      'ktv.port': '23333' | string
+
+      /**
+       * K歌服务是否绑定到局域网
+       */
+      'ktv.bindLan': boolean
+
+      /**
+       * 是否只允许通过扫码票据进入K歌页面（关闭后同一局域网可直接打开地址进入）
+       */
+      'ktv.requireInvite': boolean
+
+      /**
        * 是否在离开搜索界面时自动清空搜索框
        */
       'odc.isAutoClearSearchInput': boolean

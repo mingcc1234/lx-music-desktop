@@ -74,6 +74,15 @@ export default {
           name: 'Download',
         },
         {
+          to: '/ktv',
+          tips: t('ktv'),
+          icon: '#icon-audio-wave',
+          iconSize: '0 0 24 24',
+          size,
+          enable: appSetting['ktv.enable'],
+          name: 'Ktv',
+        },
+        {
           to: '/setting',
           tips: t('setting'),
           icon: '#icon-setting',

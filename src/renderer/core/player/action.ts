@@ -264,6 +264,19 @@ export const playList = (listId: string, index: number) => {
   handlePlay()
 }
 
+/**
+ * K歌：播放主进程点歌队列指定的曲目
+ * 不写入已播放列表、不进用户歌单，退出后不影响原有播放列表
+ */
+export const playKtvMusic = (musicInfo: LX.Music.MusicInfo) => {
+  window.lx.isPlayedStop = false
+  clearPlayedList()
+  clearTempPlayeList()
+  setPlayListId(null)
+  setPlayMusicInfo(null, musicInfo, true)
+  handlePlay()
+}
+
 const handleToggleStop = () => {
   stop()
   setTimeout(() => {
