@@ -1,7 +1,7 @@
 import { watch } from '@common/utils/vueTools'
 import { appSetting } from '@renderer/store/setting'
 import { ktv } from '@renderer/store/ktv'
-import { sendKtvAction, onKtvStatus } from '@renderer/utils/ipc'
+import { sendKtvAction, onKtvStatus, onKtvAcmeProgress } from '@renderer/utils/ipc'
 
 export default () => {
   const applyStatus = (status: LX.Ktv.Status) => {
@@ -35,6 +35,10 @@ export default () => {
     ktv.session = params
   })
 
+  onKtvAcmeProgress(({ params }) => {
+    if (params) Object.assign(ktv.acmeProgress, params)
+  })
+
   watch(() => appSetting['ktv.enable'], enable => {
     if (!enable) {
       ktv.session = null
@@ -53,17 +57,31 @@ export default () => {
     void handleEnable(true, appSetting['ktv.port'], bindLan)
   })
 
-  // 对外域名变化无需重启服务，仅刷新状态让二维码/地址更新
+  // 对外域名变化：Let's Encrypt 模式需要重新按域名申请证书，其它模式仅刷新状态让二维码/地址更新
   watch(() => appSetting['ktv.publicHost'], () => {
     if (!appSetting['ktv.enable']) return
+    if (appSetting['ktv.httpsCertMode'] === 'acme') {
+      void handleEnable(true, appSetting['ktv.port'], appSetting['ktv.bindLan'])
+      return
+    }
     void sendKtvAction<LX.Ktv.Status>('status').then(applyStatus).catch(() => {})
   })
 
-  // HTTPS 证书模式/路径变化需要重启服务重新加载证书（自签模式下修改备用路径无需重启）
-  watch(() => [appSetting['ktv.httpsCertMode'], appSetting['ktv.httpsCertPath'], appSetting['ktv.httpsKeyPath']], (value, oldValue) => {
+  // HTTPS 证书模式/路径/申请参数变化需要重启服务重新加载证书（自签模式下修改备用路径无需重启）
+  watch(() => [
+    appSetting['ktv.httpsCertMode'],
+    appSetting['ktv.httpsCertPath'],
+    appSetting['ktv.httpsKeyPath'],
+    appSetting['ktv.acmeEmail'],
+    appSetting['ktv.acmeHttpPort'],
+  ], (value, oldValue) => {
     if (!appSetting['ktv.enable']) return
-    const mode = value[0]
-    if (mode !== 'custom' && oldValue && oldValue[0] === mode) return
+    const [mode, certPath, keyPath, acmeEmail, acmeHttpPort] = value
+    const [oldMode, oldCertPath, oldKeyPath, oldAcmeEmail, oldAcmeHttpPort] = oldValue || []
+    let needRestart = mode !== oldMode
+    if (!needRestart && mode === 'custom') needRestart = certPath !== oldCertPath || keyPath !== oldKeyPath
+    if (!needRestart && mode === 'acme') needRestart = acmeEmail !== oldAcmeEmail || acmeHttpPort !== oldAcmeHttpPort
+    if (!needRestart) return
     void handleEnable(true, appSetting['ktv.port'], appSetting['ktv.bindLan'])
   })
 

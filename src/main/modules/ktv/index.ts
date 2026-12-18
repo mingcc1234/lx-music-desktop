@@ -2,7 +2,9 @@ import { app } from 'electron'
 import { mainHandle, mainOn } from '@common/mainIpc'
 import { KTV_RENDERER_EVENT_NAME } from '@common/ipcNames'
 import { handleResponse } from './bridge'
-import { startServer, stopServer, getStatus, sendSpectrum, sendPitch, notifyRecordingsChanged } from './server'
+import { startServer, stopServer, getStatus, getKtvBaseUrl, applyAcmeCertificateNow, sendSpectrum, sendPitch, notifyRecordingsChanged } from './server'
+import { generateScreenApk, getScreenApkInfo } from './screenApk'
+import { getAcmeProgress, runAcmePreflight, confirmAcmeDnsChallenge, cancelAcmeDnsChallenge } from './acme'
 import { diagnose } from './diagnose'
 import * as session from './session'
 import * as recordings from './recordings'
@@ -149,6 +151,36 @@ export default () => {
       }
       case 'phoneMics':
         return phoneMic.getActiveMics()
+      case 'screenApkGenerate': {
+        const current = getStatus()
+        if (!current.status) return { ok: false, message: 'K歌服务未启动，无法生成大屏 APK' }
+        return generateScreenApk({
+          screenUrl: current.screenUrl,
+          hostName: current.hostName,
+          baseUrl: getKtvBaseUrl(),
+        })
+      }
+      case 'screenApkInfo': {
+        const current = getStatus()
+        if (!current.status) return null
+        return getScreenApkInfo(getKtvBaseUrl())
+      }
+      case 'acmeProgress':
+        return getAcmeProgress()
+      case 'acmeApply':
+        return await applyAcmeCertificateNow()
+      case 'acmePreflight': {
+        const rawHost = String(global.lx.appSetting?.['ktv.publicHost'] ?? '').trim()
+        const email = String(global.lx.appSetting?.['ktv.acmeEmail'] ?? '').trim()
+        const portRaw = Number(global.lx.appSetting?.['ktv.acmeHttpPort'])
+        const httpPort = Number.isInteger(portRaw) && portRaw >= 1 && portRaw <= 65535 ? portRaw : 80
+        const challengeType = global.lx.appSetting?.['ktv.acmeChallengeType'] === 'dns-01' ? 'dns-01' : 'http-01'
+        return await runAcmePreflight({ publicHost: rawHost, email, httpPort, challengeType })
+      }
+      case 'acmeDnsContinue':
+        return confirmAcmeDnsChallenge()
+      case 'acmeDnsCancel':
+        return cancelAcmeDnsChallenge()
     }
   })
 

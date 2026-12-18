@@ -191,6 +191,27 @@ declare namespace LX {
       data: { clientId: string, seq: number, sampleRate: number, pcm: ArrayBuffer }
     }
 
+    // Let's Encrypt 证书申请/续期进度
+    interface AcmeProgress {
+      status: 'idle' | 'running' | 'success' | 'error'
+      stage: 'idle' | 'preparing' | 'connecting' | 'validating' | 'dns-01' | 'issuing' | 'success' | 'error'
+      message: string
+      percent: number
+      domain: string
+      challenge: '' | 'http-01' | 'dns-01'
+      dnsRecordName: string
+      dnsRecordValue: string
+      waitingDns: boolean
+      error: string
+      updatedAt: number
+    }
+
+    interface AcmePreflightResult {
+      ok: boolean
+      items: DiagnoseItem[]
+      at: number
+    }
+
     interface Status {
       status: boolean
       message: string
@@ -208,7 +229,7 @@ declare namespace LX {
       // 本地 CA 证书 SHA-256 指纹，用于手机端核对
       caFingerprint: string
       // 当前生效的 HTTPS 证书信息（自签或自定义）
-      certMode: 'selfsigned' | 'custom'
+      certMode: 'selfsigned' | 'custom' | 'acme'
       certFingerprint: string
       certSubject: string
       certIssuer: string
@@ -220,6 +241,10 @@ declare namespace LX {
       certWarning: string
       qr: string
       ticketExpireAt: number
+      // 最近生成的大屏 APK 下载地址 / 大小 / 生成时间
+      screenApkUrl: string
+      screenApkSize: number
+      screenApkAt: number
     }
 
     interface EnableServer {
@@ -298,6 +323,13 @@ declare namespace LX {
     | Action<'cacheSetMax', { maxGb: number }>
     | Action<'cacheClear'>
     | Action<'phoneMics'>
+    | Action<'screenApkGenerate'>
+    | Action<'screenApkInfo'>
+    | Action<'acmeProgress'>
+    | Action<'acmeApply'>
+    | Action<'acmePreflight'>
+    | Action<'acmeDnsContinue'>
+    | Action<'acmeDnsCancel'>
 
     interface LyricWord {
       // 相对整首歌的毫秒时间

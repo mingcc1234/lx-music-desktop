@@ -13,6 +13,16 @@
       "skipFiles": ["<node_internals>/**"]
     },
     {
+      "name": "📦 一键打包 Windows 安装包",
+      "type": "node",
+      "request": "launch",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["run", "pack"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "skipFiles": ["<node_internals>/**"]
+    },
+    {
       "name": "🔌 附加到 Electron (5858)",
       "type": "node",
       "request": "attach",

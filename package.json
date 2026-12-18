@@ -167,6 +167,7 @@
   },
   "dependencies": {
     "@simonwep/pickr": "1.10.3",
+    "acme-client": "^5.4.0",
     "better-sqlite3": "^13.2.0",
     "bufferutil": "^4.2.0",
     "comlink": "~4.3.1",

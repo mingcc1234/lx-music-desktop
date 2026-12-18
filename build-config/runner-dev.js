@@ -7,6 +7,8 @@ const path = require('path')
 const { spawn } = require('child_process')
 const webpack = require('webpack')
 const WebpackDevServer = require('webpack-dev-server')
+const HtmlWebpackPlugin = require('html-webpack-plugin')
+const webpackHotMiddleware = require('webpack-hot-middleware')
 
 const mainConfig = require('./main/webpack.config.dev')
 const rendererConfig = require('./renderer/webpack.config.dev')
@@ -17,11 +19,13 @@ const replaceLib = require('./build-before-pack')
 const treeKill = require('tree-kill')
 const { debounce } = require('./utils')
 
-// 编译完成后，等待这么久没有新的编译完成再重启 Electron（AI 连续改多个文件时避免频繁重启）
+// 主进程改动后，等待这么久没有新的编译完成再重启 Electron（AI 连续改多个文件时避免频繁重启）
 const ELECTRON_RESTART_DELAY = 15000
 
 let electronProcess = null
 let isRestartingElectron = false
+let hotMiddlewareRenderer
+let hotMiddlewareRendererLyric
 
 
 function startRenderer() {
@@ -29,26 +33,38 @@ function startRenderer() {
     // rendererConfig.entry.renderer = [path.join(__dirname, 'dev-client')].concat(rendererConfig.entry.renderer)
     // rendererConfig.mode = 'development'
     const compiler = webpack(rendererConfig)
-    let firstRun = true
-    compiler.hooks.done.tap('restart-electron-on-change', () => {
-      if (firstRun) {
-        firstRun = false
-        return
-      }
-      scheduleRestartElectron()
+    hotMiddlewareRenderer = webpackHotMiddleware(compiler, {
+      log: false,
+      heartbeat: 2500,
     })
+
+    compiler.hooks.compilation.tap('compilation', compilation => {
+      // console.log(Object.keys(compilation.hooks))
+      HtmlWebpackPlugin.getHooks(compilation).beforeEmit.tapAsync('html-webpack-plugin-after-emit', (data, cb) => {
+        hotMiddlewareRenderer.publish({ action: 'reload' })
+        cb()
+      })
+    })
+
+    // compiler.hooks.done.tap('done', stats => {
+    //   // logStats('Renderer', 'Compile done')
+    //   // logStats('Renderer', stats)
+    // })
 
     const server = new WebpackDevServer({
       port: 9080,
-      hot: false,
-      liveReload: false,
+      hot: true,
       historyApiFallback: true,
       static: {
         directory: path.join(__dirname, '../src/common/theme/images'),
         publicPath: '/theme_images',
       },
-      client: false,
+      client: {
+        logging: 'warn',
+        overlay: true,
+      },
       setupMiddlewares(middlewares, devServer) {
+        devServer.app.use(hotMiddlewareRenderer)
         setImmediate(() => {
           devServer.middleware.waitUntilValid(resolve)
         })
@@ -66,25 +82,37 @@ function startRendererLyric() {
     // rendererConfig.entry.renderer = [path.join(__dirname, 'dev-client')].concat(rendererConfig.entry.renderer)
     // rendererConfig.mode = 'development'
     const compiler = webpack(rendererLyricConfig)
-    let firstRun = true
-    compiler.hooks.done.tap('restart-electron-on-change', () => {
-      if (firstRun) {
-        firstRun = false
-        return
-      }
-      scheduleRestartElectron()
+    hotMiddlewareRendererLyric = webpackHotMiddleware(compiler, {
+      log: false,
+      heartbeat: 2500,
     })
+
+    compiler.hooks.compilation.tap('compilation', compilation => {
+      // console.log(Object.keys(compilation.hooks))
+      HtmlWebpackPlugin.getHooks(compilation).beforeEmit.tapAsync('html-webpack-plugin-after-emit', (data, cb) => {
+        hotMiddlewareRendererLyric.publish({ action: 'reload' })
+        cb()
+      })
+    })
+
+    // compiler.hooks.done.tap('done', stats => {
+    //   // logStats('Renderer', 'Compile done')
+    //   // logStats('Renderer', stats)
+    // })
 
     const server = new WebpackDevServer({
       port: 9081,
-      hot: false,
-      liveReload: false,
+      hot: true,
       historyApiFallback: true,
       // static: {
       //   directory: path.join(__dirname, '../'),
       // },
-      client: false,
+      client: {
+        logging: 'warn',
+        overlay: true,
+      },
       setupMiddlewares(middlewares, devServer) {
+        devServer.app.use(hotMiddlewareRenderer)
         setImmediate(() => {
           devServer.middleware.waitUntilValid(resolve)
         })
@@ -101,19 +129,13 @@ function startRendererScripts() {
     // mainConfig.entry.main = [path.join(__dirname, '../src/main/index.dev.js')].concat(mainConfig.entry.main)
     // mainConfig.mode = 'development'
     const compiler = webpack(rendererScriptConfig)
-    let firstRun = true
 
     compiler.watch({}, (err, stats) => {
       if (err) {
         console.log(err)
         return
       }
-      if (firstRun) {
-        firstRun = false
-        resolve()
-        return
-      }
-      scheduleRestartElectron()
+      resolve()
     })
   })
 }
@@ -152,7 +174,7 @@ async function restartElectron() {
   startElectron()
 }
 
-// 所有编译任务共用的防抖重启
+// 主进程编译完成后的防抖重启
 const scheduleRestartElectron = debounce(restartElectron, ELECTRON_RESTART_DELAY)
 
 function startMain() {
@@ -161,6 +183,12 @@ function startMain() {
     // mainConfig.entry.main = [path.join(__dirname, '../src/main/index.dev.js')].concat(mainConfig.entry.main)
     // mainConfig.mode = 'development'
     const compiler = webpack(mainConfig)
+
+    compiler.hooks.watchRun.tapAsync('watch-run', (compilation, done) => {
+      hotMiddlewareRenderer.publish({ action: 'compiling' })
+      hotMiddlewareRendererLyric.publish({ action: 'compiling' })
+      done()
+    })
 
     compiler.watch({}, (err, stats) => {
       if (err) {

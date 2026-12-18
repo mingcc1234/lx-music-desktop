@@ -53,6 +53,7 @@ const options = {
   extraResources: [
     './licenses',
     { from: './models', to: 'models', filter: ['*.onnx'] },
+    { from: './resources/ktv-apk', to: 'ktv-apk' },
   ],
   publish: [
     {

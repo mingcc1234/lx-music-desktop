@@ -890,3 +890,9 @@ export const onKtvPhoneMic = (listener: LX.IpcRendererEventListenerParams<LX.Ktv
     rendererOff(KTV_RENDERER_EVENT_NAME.phoneMic, listener)
   }
 }
+export const onKtvAcmeProgress = (listener: LX.IpcRendererEventListenerParams<LX.Ktv.AcmeProgress>): RemoveListener => {
+  rendererOn(KTV_RENDERER_EVENT_NAME.acmeProgress, listener)
+  return () => {
+    rendererOff(KTV_RENDERER_EVENT_NAME.acmeProgress, listener)
+  }
+}

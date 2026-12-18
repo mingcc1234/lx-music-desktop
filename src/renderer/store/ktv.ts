@@ -14,6 +14,8 @@ export const ktv = reactive<{
   favoriteIds: string[]
   // 当前在线（正在当作话筒）的手机
   phoneMics: LX.Ktv.PhoneMicInfo[]
+  // Let's Encrypt 证书申请/续期进度
+  acmeProgress: LX.Ktv.AcmeProgress
 }>({
   status: {
     status: false,
@@ -37,6 +39,9 @@ export const ktv = reactive<{
     certWarning: '',
     qr: '',
     ticketExpireAt: 0,
+    screenApkUrl: '',
+    screenApkSize: 0,
+    screenApkAt: 0,
   },
   session: null,
   diagnose: null,
@@ -46,4 +51,17 @@ export const ktv = reactive<{
   cachedSongs: [],
   favoriteIds: [],
   phoneMics: [],
+  acmeProgress: {
+    status: 'idle',
+    stage: 'idle',
+    message: '',
+    percent: 0,
+    domain: '',
+    challenge: '',
+    dnsRecordName: '',
+    dnsRecordValue: '',
+    waitingDns: false,
+    error: '',
+    updatedAt: 0,
+  },
 })

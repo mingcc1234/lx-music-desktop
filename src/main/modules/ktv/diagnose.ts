@@ -1,4 +1,5 @@
 import https from 'node:https'
+import { lookup } from 'node:dns/promises'
 import { getAddress } from '@common/utils/nodejs'
 import { request } from './bridge'
 
@@ -97,11 +98,12 @@ export const diagnose = async(status: LX.Ktv.Status): Promise<LX.Ktv.DiagnoseRes
 
   if (status.status) {
     const hasCert = !!status.certFingerprint || !!status.caFingerprint
-    const isCustom = status.certMode === 'custom'
+    const isTrusted = status.certMode === 'custom' || status.certMode === 'acme'
     const expireText = status.certValidTo ? `，有效期至 ${new Date(status.certValidTo).toLocaleDateString()}` : ''
     let detail = ''
     if (!hasCert) detail = 'HTTPS 证书未生成'
-    else if (isCustom) detail = `自定义证书：${status.certSubject || '未知主题'}（颁发者 ${status.certIssuer || '未知'}${expireText}）`
+    else if (status.certMode === 'acme') detail = `Let's Encrypt 证书：${status.certSubject || '未知主题'}（颁发者 ${status.certIssuer || '未知'}${expireText}）`
+    else if (status.certMode === 'custom') detail = `自定义证书：${status.certSubject || '未知主题'}（颁发者 ${status.certIssuer || '未知'}${expireText}）`
     else detail = `自签证书已就绪；手机首次当麦克风前需先打开 ${status.certUrl || '证书安装页'} 安装并信任 CA`
     if (hasCert && status.certWarning) detail += `；提示：${status.certWarning}`
     push({
@@ -112,8 +114,8 @@ export const diagnose = async(status: LX.Ktv.Status): Promise<LX.Ktv.DiagnoseRes
       suggestion: !hasCert
         ? '重新开启 K歌 服务以生成本地证书'
         : status.certWarning
-          ? '检查「设置 → K歌 → HTTPS 证书」中的证书文件、公网域名或有效期'
-          : (isCustom ? undefined : '也可以改用带可信证书的公网域名并配置自定义证书，手机无需安装本地 CA'),
+          ? '检查「设置 → K歌 → HTTPS 证书」中的证书文件、公网域名、80 端口映射或有效期'
+          : (isTrusted ? undefined : '也可以改用带可信证书的公网域名并配置自定义证书，手机无需安装本地 CA'),
     })
     const publicHost = String(global.lx.appSetting['ktv.publicHost'] ?? '').trim()
     if (publicHost && !/^https:\/\//i.test(publicHost)) {
@@ -124,6 +126,38 @@ export const diagnose = async(status: LX.Ktv.Status): Promise<LX.Ktv.DiagnoseRes
         detail: '当前填写的对外地址不是 HTTPS，手机麦克风将无法使用',
         suggestion: '将对外地址改为 https:// 开头的域名，或清空它改用局域网自签证书地址',
       })
+    }
+    if (publicHost) {
+      let host = ''
+      try {
+        host = new URL(/^https?:\/\//i.test(publicHost) ? publicHost : `https://${publicHost}`).hostname.replace(/^\[|\]$/g, '')
+      } catch {}
+      const isIp = /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.includes(':')
+      if (!host || isIp || host.toLowerCase() == 'localhost') {
+        push({
+          id: 'publicHostDns',
+          label: '对外域名解析',
+          status: 'warn',
+          detail: host ? `当前对外地址使用的是 ${host}，无法用于 Let's Encrypt 自动申请` : '对外地址格式无效',
+          suggestion: '请在「对外域名/公网地址」填写已解析到本机公网 IP 的域名，例如 https://mingmingcc.cc',
+        })
+      } else {
+        const fallback = new Promise<string[]>((resolve) => {
+          const timer = setTimeout(() => { resolve([]) }, 3000)
+          timer.unref?.()
+        })
+        const addresses = await Promise.race([
+          lookup(host, { all: true }).then(list => [...new Set(list.map(item => item.address))]).catch(() => []),
+          fallback,
+        ])
+        push({
+          id: 'publicHostDns',
+          label: '对外域名解析',
+          status: addresses.length ? 'ok' : 'warn',
+          detail: addresses.length ? `${host} 解析到 ${addresses.join('、')}` : `${host} 域名解析失败`,
+          suggestion: addresses.length ? undefined : '检查域名 DNS 解析是否生效、DDNS 是否已更新到当前公网 IP',
+        })
+      }
     }
   }
 

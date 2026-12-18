@@ -19,6 +19,34 @@
         "showReuseMessage": false,
         "clear": true
       }
+    },
+    {
+      "label": "一键打包 Windows 安装包 (x64 setup)",
+      "type": "npm",
+      "script": "pack",
+      "problemMatcher": [],
+      "presentation": {
+        "echo": true,
+        "reveal": "always",
+        "focus": false,
+        "panel": "new",
+        "showReuseMessage": false,
+        "clear": true
+      }
+    },
+    {
+      "label": "一键打包免安装目录 (pack:dir)",
+      "type": "npm",
+      "script": "pack:dir",
+      "problemMatcher": [],
+      "presentation": {
+        "echo": true,
+        "reveal": "always",
+        "focus": false,
+        "panel": "new",
+        "showReuseMessage": false,
+        "clear": true
+      }
     }
   ]
 }

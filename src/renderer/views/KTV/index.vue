@@ -17,6 +17,10 @@
     <div v-else-if="!ktv.status.status" :class="$style.empty">
       <p>K歌服务未启动</p>
       <p v-if="ktv.status.message" :class="$style.error">{{ ktv.status.message }}</p>
+      <template v-if="appSetting['ktv.httpsCertMode'] === 'acme' && ktv.acmeProgress.status !== 'idle'">
+        <p>Let's Encrypt 证书申请（{{ ktv.acmeProgress.percent }}%）：{{ ktv.acmeProgress.message || '等待申请…' }}</p>
+        <p v-if="ktv.acmeProgress.error" :class="$style.error">失败原因：{{ ktv.acmeProgress.error }}</p>
+      </template>
       <base-btn @click="refreshStatus">重试</base-btn>
     </div>
 
@@ -26,7 +30,7 @@
           <p :class="$style.cardTitle">手机扫码或输入地址点歌（HTTPS）</p>
           <img :class="$style.qr" :src="ktv.status.qr" alt="KTV QR" />
           <p :class="$style.url">{{ ktv.status.fixedUrl }}</p>
-          <p :class="$style.tip">同一网络下（局域网或公网），手机浏览器打开上方地址就能进入；建议收藏，以后不用再扫码。<span v-show="ktv.status.certMode !== 'custom'">首次使用手机当麦克风前，请先扫描下方二维码安装并信任本地证书。</span><span v-show="ktv.status.certMode === 'custom'">公网访问请确认域名与证书一致。</span></p>
+          <p :class="$style.tip">同一网络下（局域网或公网），手机浏览器打开上方地址就能进入；建议收藏，以后不用再扫码。<span v-show="ktv.status.certMode === 'selfsigned'">首次使用手机当麦克风前，请先扫描下方二维码安装并信任本地证书。</span><span v-show="ktv.status.certMode !== 'selfsigned'">公网访问请确认域名与证书一致。</span></p>
           <div :class="$style.screenActions">
             <base-btn min @click="copyFixedUrl">复制点歌地址</base-btn>
           </div>
@@ -34,9 +38,10 @@
         </div>
 
         <div :class="$style.card">
-          <p :class="$style.cardTitle">{{ ktv.status.certMode === 'custom' ? '手机当话筒 · 自定义 HTTPS 证书' : '手机当话筒 · 安装证书' }}</p>
-          <div v-show="ktv.status.certMode === 'custom'">
-            <p :class="$style.tip">当前使用自定义证书，手机无需安装本地 CA；请通过 https:// 开头且与证书域名一致的公网地址访问（需完成端口映射或反向代理）。</p>
+          <p :class="$style.cardTitle">{{ ktv.status.certMode === 'acme' ? "手机当话筒 · Let's Encrypt 证书" : ktv.status.certMode === 'custom' ? '手机当话筒 · 自定义 HTTPS 证书' : '手机当话筒 · 安装证书' }}</p>
+          <p v-if="ktv.status.certMode === 'acme' && ktv.acmeProgress.status === 'running'" :class="$style.tip">正在申请/续期 Let's Encrypt 证书（{{ ktv.acmeProgress.percent }}%）：{{ ktv.acmeProgress.message }}</p>
+          <div v-show="ktv.status.certMode !== 'selfsigned'">
+            <p :class="$style.tip">{{ ktv.status.certMode === 'acme' ? "当前使用 Let's Encrypt 自动申请的证书，手机无需安装本地 CA；请通过 https:// 开头且与证书域名一致的公网地址访问。" : '当前使用自定义证书，手机无需安装本地 CA；请通过 https:// 开头且与证书域名一致的公网地址访问（需完成端口映射或反向代理）。' }}</p>
             <p :class="$style.url">{{ ktv.status.certSubject }}</p>
             <p :class="$style.tip">颁发者：{{ ktv.status.certIssuer || '-' }}</p>
             <p :class="$style.tip">有效期至：{{ formatCertDate(ktv.status.certValidTo) }}</p>
@@ -44,7 +49,7 @@
             <p v-if="ktv.status.certFingerprint" :class="$style.fingerprint">证书指纹（SHA-256）：{{ ktv.status.certFingerprint }}</p>
             <p v-if="ktv.status.certWarning" :class="$style.error">{{ ktv.status.certWarning }}</p>
           </div>
-          <div v-show="ktv.status.certMode !== 'custom'">
+          <div v-show="ktv.status.certMode === 'selfsigned'">
             <img v-if="ktv.status.certQr" :class="$style.qrSmall" :src="ktv.status.certQr" alt="证书安装 QR" />
             <p :class="$style.tip">手机浏览器只在 HTTPS 安全连接下允许使用麦克风。用手机扫这个码，按页面提示安装并信任「LX Music KTV」本地证书，再打开上面的点歌地址即可</p>
             <p :class="$style.url">{{ ktv.status.certUrl }}</p>
@@ -64,7 +69,17 @@
           <div :class="$style.screenActions">
             <base-btn min @click="copyScreenUrl">复制投屏地址</base-btn>
             <base-btn min outline @click="openScreen">在新窗口预览</base-btn>
+            <base-btn min outline :disabled="apkGenerating" @click="generateScreenApk">{{ apkGenerating ? '生成中…' : '生成大屏APK' }}</base-btn>
           </div>
+          <p :class="$style.tip">大屏 APK 为安卓电视 / 投影盒子安装包，只内置当前连接信息，安装后打开即进入当前大屏页面</p>
+          <p v-if="apkTip" :class="$style.copyTip">{{ apkTip }}</p>
+          <template v-if="screenApkUrl">
+            <p :class="$style.url">{{ screenApkUrl }}</p>
+            <div :class="$style.screenActions">
+              <base-btn min outline @click="copyScreenApkUrl">复制下载地址</base-btn>
+            </div>
+            <p v-if="apkCopyTip" :class="$style.copyTip">{{ apkCopyTip }}</p>
+          </template>
         </div>
       </div>
 
@@ -738,6 +753,43 @@ export default {
     const openScreen = () => {
       window.open(ktv.status.screenUrl, '_blank')
     }
+    // 生成内置当前连接信息的大屏 APK，并展示下载地址
+    const apkGenerating = ref(false)
+    const apkTip = ref('')
+    const apkCopyTip = ref('')
+    const screenApkUrl = computed(() => ktv.status.screenApkUrl || '')
+    const generateScreenApk = async() => {
+      if (apkGenerating.value) return
+      apkGenerating.value = true
+      apkTip.value = ''
+      apkCopyTip.value = ''
+      try {
+        const result = await sendKtvAction('screenApkGenerate')
+        if (!result || result.ok === false) {
+          apkTip.value = result?.message || '生成大屏 APK 失败'
+          return
+        }
+        if (result.data) {
+          ktv.status.screenApkUrl = result.data.url || ''
+          ktv.status.screenApkSize = result.data.size || 0
+          ktv.status.screenApkAt = result.data.at || 0
+        }
+        apkTip.value = '大屏 APK 已生成，在电视或手机浏览器打开下方下载地址安装即可'
+      } catch (err) {
+        apkTip.value = err?.message || '生成大屏 APK 失败'
+      } finally {
+        apkGenerating.value = false
+      }
+    }
+    const copyScreenApkUrl = async() => {
+      if (!screenApkUrl.value) return
+      try {
+        await navigator.clipboard.writeText(screenApkUrl.value)
+        apkCopyTip.value = 'APK 下载地址已复制'
+      } catch {
+        apkCopyTip.value = '复制失败，请手动选择地址复制'
+      }
+    }
     const handleDiagnose = () => {
       ktv.diagnosing = true
       void sendKtvAction('diagnose').then(result => {
@@ -783,9 +835,20 @@ export default {
       }
     }
 
+    const refreshAcmeProgress = () => {
+      void sendKtvAction('acmeProgress').then(data => {
+        if (data) Object.assign(ktv.acmeProgress, data)
+      }).catch(() => {})
+    }
+    let acmePollTimer = null
+
     onMounted(() => {
       refreshStatus()
       refreshSession()
+      refreshAcmeProgress()
+      acmePollTimer = setInterval(() => {
+        if (appSetting['ktv.httpsCertMode'] === 'acme') refreshAcmeProgress()
+      }, 2000)
       void refreshCachedSongs()
       void refreshCacheInfo()
       refreshTimer = setInterval(refreshStatus, 60000)
@@ -793,6 +856,7 @@ export default {
     })
     onBeforeUnmount(() => {
       if (refreshTimer) clearInterval(refreshTimer)
+      if (acmePollTimer) clearInterval(acmePollTimer)
       if (copyTipTimer) clearTimeout(copyTipTimer)
       if (songTipTimer) clearTimeout(songTipTimer)
       if (cacheTipTimer) clearTimeout(cacheTipTimer)
@@ -844,6 +908,12 @@ export default {
       copyCertUrl,
       copyScreenUrl,
       openScreen,
+      apkGenerating,
+      apkTip,
+      apkCopyTip,
+      screenApkUrl,
+      generateScreenApk,
+      copyScreenApkUrl,
       handleDiagnose,
       copyDiagnose,
       diagnoseTip,

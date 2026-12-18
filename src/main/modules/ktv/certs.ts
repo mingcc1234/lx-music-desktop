@@ -5,6 +5,7 @@ import crypto from 'node:crypto'
 import { app } from 'electron'
 import { generate } from 'selfsigned'
 import { getAddress } from '@common/utils/nodejs'
+import { ACME_RENEW_BEFORE_MS, issueAcmeCertificate, loadAcmeCertificate, setAcmeProgress } from './acme'
 
 const CA_FILE = 'ca.crt'
 const CA_KEY_FILE = 'ca.key'
@@ -30,8 +31,8 @@ export interface KtvCertificateBundle {
   serverValidTo: number
   mobileConfig: string
   sans: string
-  // 当前实际生效的证书来源：自签或用户配置的自定义证书
-  source: 'selfsigned' | 'custom'
+  // 当前实际生效的证书来源：自签 / 用户配置的自定义证书 / Let's Encrypt 自动申请
+  source: 'selfsigned' | 'custom' | 'acme'
   certFingerprint: string
   certSubject: string
   certIssuer: string
@@ -387,12 +388,189 @@ export const getHostMismatchWarning = (publicHost: string): string => {
   return ''
 }
 
-export const ensureCertificates = async(): Promise<KtvCertificateBundle> => {
+const isAcmeDomain = (domain: string): boolean => {
+  if (!domain) return false
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(domain) || domain.includes(':')) return false
+  const lower = domain.toLowerCase()
+  if (lower == 'localhost' || lower.endsWith('.local') || lower.endsWith('.localhost')) return false
+  return /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i.test(domain)
+}
+
+const readAcmeOptions = () => {
+  const rawHost = String(global.lx.appSetting?.['ktv.publicHost'] ?? '').trim()
+  const domain = extractHost(rawHost)
+  const email = String(global.lx.appSetting?.['ktv.acmeEmail'] ?? '').trim()
+  const portRaw = Number(global.lx.appSetting?.['ktv.acmeHttpPort'])
+  const httpPort = Number.isInteger(portRaw) && portRaw >= 1 && portRaw <= 65535 ? portRaw : 80
+  return { rawHost, domain, email, httpPort }
+}
+
+const buildAcmeBundle = (
+  base: KtvCertificateBundle,
+  cert: { key: string, cert: string, validTo: number },
+  warning: string,
+): KtvCertificateBundle => {
+  const leaf = parseCert(extractFirstCertPem(cert.cert))
+  if (!leaf) throw new Error('证书格式无效')
+  customLeafCert = leaf
+  return {
+    ...base,
+    key: cert.key,
+    cert: cert.cert,
+    source: 'acme',
+    certFingerprint: leaf.fingerprint256,
+    certSubject: leaf.subject,
+    certIssuer: leaf.issuer,
+    certValidTo: cert.validTo,
+    certNames: leaf.subjectAltName ?? '',
+    warning,
+  }
+}
+
+export const ensureCertificates = async(options?: { forceAcme?: boolean }): Promise<KtvCertificateBundle> => {
   if (generating) return await generating
   const task = (async(): Promise<KtvCertificateBundle> => {
     // 自签证书始终保留：自定义证书不可用时回退，同时保留手机端证书安装引导页能力
     const base = await buildSelfSignedBundle()
     const mode = String(global.lx.appSetting?.['ktv.httpsCertMode'] ?? 'selfsigned')
+    if (mode == 'acme') {
+      const { rawHost, domain, email, httpPort } = readAcmeOptions()
+      const challengeType = global.lx.appSetting?.['ktv.acmeChallengeType'] === 'dns-01' ? 'dns-01' : 'http-01'
+      if (!isAcmeDomain(domain)) {
+        customLeafCert = null
+        const reason = `请在「对外域名」填写有效的公网域名（当前：${rawHost || '未填写'}）`
+        setAcmeProgress({
+          status: 'error',
+          stage: 'error',
+          percent: 100,
+          domain,
+          challenge: challengeType,
+          waitingDns: false,
+          message: 'Let\'s Encrypt 证书申请失败',
+          error: reason,
+        })
+        return {
+          ...base,
+          warning: `Let's Encrypt 自动申请需要有效的公网域名，${reason}，已回退为本地自签证书`,
+        }
+      }
+      const acmeDir = path.join(base.certDir, 'acme')
+      let cached = loadAcmeCertificate(acmeDir, domain)
+      let warning = ''
+      let warningIsError = false
+      if (options?.forceAcme === true || !cached || cached.validTo - Date.now() < ACME_RENEW_BEFORE_MS) {
+        // DNS-01 需要人工添加 TXT 记录，只在用户手动点击申请时执行，避免自动启动/续期时阻塞等待
+        if (challengeType == 'dns-01' && options?.forceAcme !== true) {
+          if (cached) {
+            warning = '证书即将到期，请点击「立即申请 / 续期证书」并完成 DNS TXT 验证续期'
+          } else {
+            customLeafCert = null
+            setAcmeProgress({
+              status: 'idle',
+              stage: 'idle',
+              percent: 0,
+              domain,
+              challenge: 'dns-01',
+              dnsRecordName: '',
+              dnsRecordValue: '',
+              waitingDns: false,
+              message: 'DNS-01 验证需要手动添加 TXT 记录，请点击「立即申请 / 续期证书」',
+              error: '',
+            })
+            return {
+              ...base,
+              warning: '当前为 DNS-01 验证方式，需要点击「立即申请 / 续期证书」并按提示添加 TXT 记录，已暂用本地自签证书',
+            }
+          }
+        } else {
+          try {
+            cached = await issueAcmeCertificate({ domain, email, httpPort, challengeType, acmeDir })
+          } catch (err: any) {
+            const reason = err?.message || '网络错误'
+            warningIsError = true
+            if (cached) {
+              warning = `Let's Encrypt 证书自动续期失败（${reason}），暂时继续使用当前证书`
+              setAcmeProgress({
+                status: 'error',
+                stage: 'error',
+                percent: 100,
+                domain,
+                challenge: challengeType,
+                waitingDns: false,
+                message: 'Let\'s Encrypt 证书续期失败，暂时继续使用当前证书',
+                error: reason,
+              })
+            } else {
+              customLeafCert = null
+              setAcmeProgress({
+                status: 'error',
+                stage: 'error',
+                percent: 100,
+                domain,
+                challenge: challengeType,
+                waitingDns: false,
+                message: 'Let\'s Encrypt 证书申请失败，已回退为本地自签证书',
+                error: reason,
+              })
+              return {
+                ...base,
+                warning: `Let's Encrypt 证书自动申请失败（${reason}），已回退为本地自签证书`,
+              }
+            }
+          }
+        }
+      }
+      if (!cached) {
+        customLeafCert = null
+        setAcmeProgress({
+          status: 'error',
+          stage: 'error',
+          percent: 100,
+          domain,
+          challenge: challengeType,
+          waitingDns: false,
+          message: 'Let\'s Encrypt 证书不可用，已回退为本地自签证书',
+          error: '未获取到可用证书',
+        })
+        return { ...base, warning: 'Let\'s Encrypt 证书不可用，已回退为本地自签证书' }
+      }
+      if (!warning && cached.validTo - Date.now() < 14 * DAY) {
+        warning = `Let's Encrypt 证书将在 ${new Date(cached.validTo).toLocaleDateString()} 过期，请检查自动续期`
+      }
+      try {
+        const bundle = buildAcmeBundle(base, cached, warning)
+        if (!warningIsError) {
+          setAcmeProgress({
+            status: 'success',
+            stage: 'success',
+            percent: 100,
+            domain,
+            challenge: challengeType,
+            waitingDns: false,
+            message: `Let's Encrypt 证书已就绪，有效期至 ${new Date(cached.validTo).toLocaleDateString()}`,
+            error: '',
+          })
+        }
+        return bundle
+      } catch (err: any) {
+        customLeafCert = null
+        const reason = err?.message || '读取失败'
+        setAcmeProgress({
+          status: 'error',
+          stage: 'error',
+          percent: 100,
+          domain,
+          challenge: challengeType,
+          waitingDns: false,
+          message: 'Let\'s Encrypt 证书不可用，已回退为本地自签证书',
+          error: reason,
+        })
+        return {
+          ...base,
+          warning: `Let's Encrypt 证书不可用（${reason}），已回退为本地自签证书`,
+        }
+      }
+    }
     if (mode != 'custom') {
       customLeafCert = null
       return base

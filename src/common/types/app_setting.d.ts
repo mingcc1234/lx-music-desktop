@@ -707,9 +707,9 @@ declare global {
       'ktv.publicHost': string
 
       /**
-       * K歌服务 HTTPS 证书模式：selfsigned 自动生成自签证书 / custom 使用用户配置的证书与私钥
+       * K歌服务 HTTPS 证书模式：selfsigned 自动生成自签证书 / acme 自动申请 Let's Encrypt 证书 / custom 使用用户配置的证书与私钥
        */
-      'ktv.httpsCertMode': 'selfsigned' | 'custom'
+      'ktv.httpsCertMode': 'selfsigned' | 'custom' | 'acme'
 
       /**
        * 自定义 HTTPS 证书文件路径（PEM，可包含完整证书链）
@@ -720,6 +720,21 @@ declare global {
        * 自定义 HTTPS 私钥文件路径（PEM）
        */
       'ktv.httpsKeyPath': string
+
+      /**
+       * Let's Encrypt 账户邮箱（可选，用于证书到期提醒）
+       */
+      'ktv.acmeEmail': string
+
+      /**
+       * Let's Encrypt 域名验证方式：http-01（需公网 80 端口） / dns-01（手动添加 TXT 记录）
+       */
+      'ktv.acmeChallengeType': 'http-01' | 'dns-01'
+
+      /**
+       * Let's Encrypt HTTP-01 验证端口（需把公网 80 端口映射到本机该端口）
+       */
+      'ktv.acmeHttpPort': number
 
       /**
        * 每人最多可点歌数，0 表示不限制（默认关闭）

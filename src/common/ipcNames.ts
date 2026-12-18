@@ -159,6 +159,7 @@ const modules = {
     status: 'status',
     stem: 'stem',
     phoneMic: 'phoneMic',
+    acmeProgress: 'acmeProgress',
   },
   winLyric: {
     close: 'close',

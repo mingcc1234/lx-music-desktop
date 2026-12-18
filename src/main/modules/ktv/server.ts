@@ -24,6 +24,8 @@ import * as phoneMic from './phoneMic'
 import * as recordings from './recordings'
 import * as stems from './stems'
 import { resolveStemFile } from './stems'
+import { getScreenApkFilePath, getScreenApkInfo } from './screenApk'
+import { getAcmeProgress } from './acme'
 import * as covers from './covers'
 
 const API_PREFIX = '/ktv'
@@ -50,6 +52,9 @@ let redirectServer: http.Server | null = null
 let httpServer: http.Server | null = null
 let wss: WebSocketServer | null = null
 let heartbeatTimer: NodeJS.Timeout | null = null
+let certRenewTimer: NodeJS.Timeout | null = null
+let certRenewRunning = false
+const CERT_RENEW_CHECK_INTERVAL = 6 * 60 * 60 * 1000
 let sockets = new Set<Socket>()
 let currentPort = '23333'
 let currentHttpPort = ''
@@ -80,6 +85,9 @@ let status: LX.Ktv.Status = {
   certWarning: '',
   qr: '',
   ticketExpireAt: 0,
+  screenApkUrl: '',
+  screenApkSize: 0,
+  screenApkAt: 0,
 }
 
 const sendJson = (res: http.ServerResponse, code: number, data: unknown) => {
@@ -219,6 +227,7 @@ export const getStatus = (): LX.Ktv.Status => {
   // 二维码内容保留带票据的地址，开启「只允许扫码进入」时扫码才能通过校验
   const joinUrl = buildJoinUrl(currentPort, auth.getTicket())
   const certUrl = buildCertUrl()
+  const apkInfo = getScreenApkInfo(buildBaseUrl(currentPort))
   return {
     ...status,
     port: currentPort,
@@ -240,6 +249,39 @@ export const getStatus = (): LX.Ktv.Status => {
     certWarning: getCertWarning(),
     qr: createQr(joinUrl),
     ticketExpireAt: auth.getTicketExpireAt(),
+    screenApkUrl: apkInfo?.url ?? '',
+    screenApkSize: apkInfo?.size ?? 0,
+    screenApkAt: apkInfo?.at ?? 0,
+  }
+}
+
+// 当前对外访问根地址（供大屏 APK 下载地址等拼接使用）
+export const getKtvBaseUrl = () => buildBaseUrl(currentPort)
+
+// 手动立即申请/续期 Let's Encrypt 证书（不依赖是否已开启 K歌 服务）
+export const applyAcmeCertificateNow = async(): Promise<{ ok: boolean, message: string }> => {
+  if (String(global.lx.appSetting?.['ktv.httpsCertMode'] ?? '') != 'acme') {
+    return { ok: false, message: '请先选择「自动申请 Let\'s Encrypt 证书」并填好对外域名' }
+  }
+  const bundle = await certs.ensureCertificates({ forceAcme: true })
+  if (status.status) {
+    if (httpsServer) {
+      try {
+        httpsServer.setSecureContext({ key: bundle.key, cert: bundle.cert })
+      } catch (err) {
+        console.error('KTV certificate hot reload failed:', err)
+      }
+    }
+    // eslint-disable-next-line require-atomic-updates
+    certInfo = bundle
+  }
+  const progress = getAcmeProgress()
+  if (progress.status == 'success') {
+    return { ok: true, message: progress.message || 'Let\'s Encrypt 证书申请成功' }
+  }
+  return {
+    ok: false,
+    message: progress.error || bundle.warning || 'Let\'s Encrypt 证书申请失败',
   }
 }
 
@@ -1051,6 +1093,33 @@ const handleRequest = (req: http.IncomingMessage, res: http.ServerResponse) => {
     return
   }
 
+  // 生成的大屏 APK 安装包下载：只暴露按文件名校验过的安装包
+  if (subPath.startsWith('/apk/') && (req.method == 'GET' || req.method == 'HEAD')) {
+    const fileName = subPath.slice('/apk/'.length)
+    const filePath = getScreenApkFilePath(fileName)
+    let stat: fs.Stats | null = null
+    try {
+      stat = filePath ? fs.statSync(filePath) : null
+    } catch {}
+    if (!stat || !stat.isFile()) {
+      sendText(res, 404, 'Not Found')
+      return
+    }
+    res.writeHead(200, {
+      'Content-Type': 'application/vnd.android.package-archive',
+      'Content-Length': stat.size,
+      'Content-Disposition': `attachment; filename="${fileName}"`,
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    })
+    if (req.method == 'HEAD') {
+      res.end()
+      return
+    }
+    fs.createReadStream(filePath).pipe(res)
+    return
+  }
+
   // 本地缓存的歌曲封面图片
   if (subPath.startsWith('/cover/') && (req.method == 'GET' || req.method == 'HEAD')) {
     const key = subPath.slice('/cover/'.length)
@@ -1448,11 +1517,47 @@ const handleStartServer = async(port: number, ip: string) => {
   httpServer = fallback.server
   currentHttpPort = String(fallback.port)
   setupRealtime()
+  startCertRenewTimer()
+}
+
+// Let's Encrypt 证书自动续期检查：证书有更新时热更新 HTTPS 服务上下文，无需重启 K歌服务
+const reloadAcmeCertificate = async() => {
+  if (certRenewRunning || !status.status || !httpsServer) return
+  if (String(global.lx.appSetting?.['ktv.httpsCertMode'] ?? '') != 'acme') return
+  certRenewRunning = true
+  try {
+    const previousFingerprint = certInfo?.certFingerprint ?? ''
+    const bundle = await certs.ensureCertificates()
+    const server = httpsServer
+    if (!server) return
+    if (bundle.certFingerprint != previousFingerprint) {
+      server.setSecureContext({ key: bundle.key, cert: bundle.cert })
+    }
+    // eslint-disable-next-line require-atomic-updates
+    certInfo = bundle
+  } catch (err) {
+    console.error('KTV certificate renewal failed:', err)
+  } finally {
+    // eslint-disable-next-line require-atomic-updates
+    certRenewRunning = false
+  }
+}
+
+const startCertRenewTimer = () => {
+  if (certRenewTimer) clearInterval(certRenewTimer)
+  certRenewTimer = setInterval(() => {
+    void reloadAcmeCertificate()
+  }, CERT_RENEW_CHECK_INTERVAL)
+  certRenewTimer.unref?.()
 }
 
 const handleStopServer = async() => {
   phoneMic.setScreenBroadcaster(null)
   phoneMic.reset()
+  if (certRenewTimer) {
+    clearInterval(certRenewTimer)
+    certRenewTimer = null
+  }
   if (heartbeatTimer) {
     clearInterval(heartbeatTimer)
     heartbeatTimer = null
@@ -1509,6 +1614,9 @@ export const stopServer = async(): Promise<LX.Ktv.Status> => {
       certWarning: '',
       qr: '',
       address: [],
+      screenApkUrl: '',
+      screenApkSize: 0,
+      screenApkAt: 0,
     }
     return { ...status }
   }
@@ -1540,6 +1648,9 @@ export const stopServer = async(): Promise<LX.Ktv.Status> => {
     certWarning: '',
     qr: '',
     address: [],
+    screenApkUrl: '',
+    screenApkSize: 0,
+    screenApkAt: 0,
   }
   return { ...status }
 }
@@ -1599,6 +1710,9 @@ export const startServer = async(port: string, bindLan: boolean): Promise<LX.Ktv
       certWarning: certInfo?.warning ?? '',
       qr: '',
       ticketExpireAt: auth.getTicketExpireAt(),
+      screenApkUrl: '',
+      screenApkSize: 0,
+      screenApkAt: 0,
     }
   }).catch((err: any) => {
     currentHttpPort = ''
@@ -1622,6 +1736,9 @@ export const startServer = async(port: string, bindLan: boolean): Promise<LX.Ktv
       certNames: '',
       certWarning: '',
       qr: '',
+      screenApkUrl: '',
+      screenApkSize: 0,
+      screenApkAt: 0,
     }
   })
   return getStatus()
