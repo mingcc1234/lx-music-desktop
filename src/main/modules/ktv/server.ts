@@ -20,16 +20,17 @@ import { request, resetBridge } from './bridge'
 import { diagnose } from './diagnose'
 import { clearLyricCache, getLyric } from './lyric'
 import * as songs from './songs'
-import * as phoneMic from './phoneMic'
 import * as recordings from './recordings'
 import * as stems from './stems'
 import { resolveStemFile } from './stems'
-import { getScreenApkFilePath, getScreenApkInfo } from './screenApk'
+import { getScreenApkFilePath, getScreenApkInfo, getCurrentScreenApkFileName } from './screenApk'
 import { getAcmeProgress } from './acme'
 import * as covers from './covers'
 
 const API_PREFIX = '/ktv'
 const MAX_BODY_SIZE = 512 * 1024
+// 手机录音人声轨上传上限（webm/opus，约 5 分钟 128kbps 仅数 MB，留足余量）
+const MAX_RECORDING_UPLOAD_SIZE = 100 * 1024 * 1024
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -52,6 +53,7 @@ let redirectServer: http.Server | null = null
 let httpServer: http.Server | null = null
 let wss: WebSocketServer | null = null
 let heartbeatTimer: NodeJS.Timeout | null = null
+let syncTimer: NodeJS.Timeout | null = null
 let certRenewTimer: NodeJS.Timeout | null = null
 let certRenewRunning = false
 const CERT_RENEW_CHECK_INTERVAL = 6 * 60 * 60 * 1000
@@ -174,6 +176,25 @@ const readBody = async(req: http.IncomingMessage): Promise<any> => new Promise((
   req.on('error', reject)
 })
 
+// 读取原始二进制请求体（手机录音人声轨上传）
+const readRawBody = async(req: http.IncomingMessage, maxSize: number): Promise<Buffer> => new Promise((resolve, reject) => {
+  let size = 0
+  const chunks: Buffer[] = []
+  req.on('data', (chunk: Buffer) => {
+    size += chunk.length
+    if (size > maxSize) {
+      reject(new Error('请求内容过大'))
+      req.destroy()
+      return
+    }
+    chunks.push(chunk)
+  })
+  req.on('end', () => {
+    resolve(Buffer.concat(chunks))
+  })
+  req.on('error', reject)
+})
+
 const getToken = (req: http.IncomingMessage, url: URL) => {
   const authHeader = req.headers.authorization
   if (typeof authHeader == 'string' && authHeader.toLowerCase().startsWith('bearer ')) {
@@ -188,6 +209,9 @@ const isLocalRequest = (req: http.IncomingMessage) => {
 }
 
 const getLanAddress = () => getAddress()[0] ?? '127.0.0.1'
+
+// 桌面端本机访问录音回放/伴奏轨的 HTTP 基础地址（走辅助 HTTP 端口，本机免 token）
+export const getLocalRecordingBaseUrl = () => (currentHttpPort ? `http://127.0.0.1:${currentHttpPort}/ktv/recording` : '')
 
 const createQr = (text: string) => {
   const qr = qrcode(0, 'M')
@@ -204,16 +228,17 @@ const getPublicOrigin = () => {
 }
 const buildBaseUrl = (port: string) => getPublicOrigin() || `https://${getLanAddress()}:${port}`
 
-const buildJoinUrl = (port: string, ticket: string) => `${buildBaseUrl(port)}/ktv/?t=${ticket}`
+// 对外访问地址统一使用最短路径：/ 点歌、/s 大屏、/c 证书安装页、/m iOS 描述文件、/a Android 证书、/d 大屏 APK 下载
+const buildJoinUrl = (port: string, ticket: string) => `${buildBaseUrl(port)}/?t=${ticket}`
 // 大屏入口统一走 HTTPS；辅助 HTTP 仅用于手机首次安装证书的引导页与电脑端内部音频资源
-const buildScreenUrl = () => `${buildBaseUrl(currentPort)}/ktv/screen`
+const buildScreenUrl = () => `${buildBaseUrl(currentPort)}/s`
 // 固定入口：不带票据，收藏后长期可用（没开「只允许扫码进入」时无需扫码、无需重新登录）
-const buildFixedUrl = (port: string) => `${buildBaseUrl(port)}/ktv/`
+const buildFixedUrl = (port: string) => `${buildBaseUrl(port)}/`
 // 证书安装引导页走辅助 HTTP，手机尚未信任自签证书也能打开
 const buildCertUrl = () => {
   if (!currentHttpPort) return ''
   const host = currentBindLan ? getLanAddress() : '127.0.0.1'
-  return `http://${host}:${currentHttpPort}/ktv/cert`
+  return `http://${host}:${currentHttpPort}/c`
 }
 
 // 证书告警：自定义证书加载/过期提示 + 与当前对外地址不匹配的提示
@@ -302,18 +327,6 @@ const broadcastToScreens = (message: unknown) => {
   }
 }
 
-// 大屏浏览器发声时，把手机麦克风 PCM 二进制帧直接转发给大屏客户端混音输出
-const broadcastBinaryToScreens = (data: Buffer) => {
-  if (!wss) return
-  for (const client of wss.clients) {
-    if ((client as any).isScreen && client.readyState == WebSocket.OPEN) {
-      try {
-        client.send(data, { binary: true })
-      } catch {}
-    }
-  }
-}
-
 // 桌面端以约 10Hz 下发的频谱，仅广播给大屏（不写入快照，避免高频同步）
 export const sendSpectrum = (data: number[]) => {
   broadcastToScreens({ type: 'spectrum', data })
@@ -342,7 +355,7 @@ let broadcastCache = {
   reverb: '',
   playback: '',
   cover: '',
-  recording: null as boolean | null,
+  recording: null as string | null,
   stem: '',
   score: null as LX.Ktv.ScoreResult | null,
 }
@@ -399,7 +412,14 @@ const handleSessionUpdate = (snapshot: LX.Ktv.SessionSnapshot) => {
   const micKey = `${snapshot.micVolume}|${snapshot.micMuted}|${snapshot.musicVolume}`
   if (micKey != broadcastCache.mic) {
     broadcastCache.mic = micKey
-    broadcast({ type: 'mic', data: { volume: snapshot.micVolume, muted: snapshot.micMuted, musicVolume: snapshot.musicVolume } })
+    broadcast({
+      type: 'mic',
+      data: {
+        volume: snapshot.micVolume,
+        muted: snapshot.micMuted,
+        musicVolume: snapshot.musicVolume,
+      },
+    })
   }
   if (snapshot.reverb != broadcastCache.reverb) {
     broadcastCache.reverb = snapshot.reverb
@@ -423,9 +443,16 @@ const handleSessionUpdate = (snapshot: LX.Ktv.SessionSnapshot) => {
     broadcastCache.cover = coverUrl
     broadcast({ type: 'cover', data: coverUrl })
   }
-  if (snapshot.recording !== broadcastCache.recording) {
-    broadcastCache.recording = snapshot.recording
-    broadcast({ type: 'recording', data: { recording: snapshot.recording } })
+  const recordingKey = JSON.stringify({
+    recording: snapshot.recording,
+    info: snapshot.recordingInfo ?? null,
+  })
+  if (recordingKey != broadcastCache.recording) {
+    broadcastCache.recording = recordingKey
+    broadcast({
+      type: 'recording',
+      data: { recording: snapshot.recording, info: snapshot.recordingInfo ?? null },
+    })
   }
   const stemJson = JSON.stringify({ stem: snapshot.stem, stems: snapshot.stems, stemReady: snapshot.stemReady })
   if (stemJson != broadcastCache.stem) {
@@ -436,7 +463,16 @@ const handleSessionUpdate = (snapshot: LX.Ktv.SessionSnapshot) => {
     broadcastCache.score = snapshot.lastScore
     broadcast({ type: 'score', data: snapshot.lastScore })
   }
+  // 实时播放进度时钟：会话有变化时立即下发，配合定时心跳让各端持续对齐
+  broadcast({ type: 'sync', data: snapshot.sync })
   sendEvent(KTV_RENDERER_EVENT_NAME.status, snapshot)
+}
+
+// 高频下发实时进度时钟（电脑端为基准），供大屏和手机对齐本地音频
+const broadcastPlaybackSync = () => {
+  const sync = session.getPlaybackSync()
+  if (!sync.queueId) return
+  broadcast({ type: 'sync', data: sync })
 }
 
 const handleNotice = (text: string) => {
@@ -785,10 +821,28 @@ const routeApi = async(req: http.IncomingMessage, res: http.ServerResponse, url:
     return
   }
 
-  if (apiPath.startsWith('/api/recordings/') && apiPath.endsWith('/export') && method == 'POST') {
-    const id = decodeURIComponent(apiPath.slice('/api/recordings/'.length, -'/export'.length))
-    const result = await recordings.exportOne(id)
-    sendJson(res, result.ok ? 200 : 400, result)
+  // 手机本地录制的麦克风人声轨上传（原始 webm 二进制），与电脑录制的伴奏轨归并为同一首录音
+  if (apiPath.startsWith('/api/recordings/') && apiPath.endsWith('/voice') && method == 'POST') {
+    const id = decodeURIComponent(apiPath.slice('/api/recordings/'.length, -'/voice'.length))
+    if (!recordings.hasMeta(id)) {
+      sendJson(res, 404, { ok: false, message: '录音会话已失效' })
+      return
+    }
+    let body: Buffer
+    try {
+      body = await readRawBody(req, MAX_RECORDING_UPLOAD_SIZE)
+    } catch (err: any) {
+      sendJson(res, 400, { ok: false, message: err.message })
+      return
+    }
+    const duration = Number(url.searchParams.get('duration'))
+    const saved = await recordings.savePart(id, 'voice', body, Number.isFinite(duration) ? duration : undefined)
+    if (!saved) {
+      sendJson(res, 400, { ok: false, message: '人声轨保存失败' })
+      return
+    }
+    notifyRecordingsChanged()
+    sendJson(res, 200, { ok: true })
     return
   }
 
@@ -863,9 +917,15 @@ const proxyMusicStream = async(req: http.IncomingMessage, res: http.ServerRespon
   nodeStream.pipe(res)
 }
 
-// 本地录音文件流（支持 Range）
-const serveRecording = (req: http.IncomingMessage, res: http.ServerResponse, id: string) => {
-  const found = recordings.getFilePath(id)
+// 本地录音文件流（支持 Range）：默认人声轨，part=accompaniment 时提供伴奏轨；download=true 以附件下载
+const serveRecording = (
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  id: string,
+  part: recordings.RecordingPart = 'voice',
+  download = false,
+) => {
+  const found = recordings.getFilePath(id, part)
   if (!found) {
     sendText(res, 404, 'Not Found')
     return
@@ -873,6 +933,12 @@ const serveRecording = (req: http.IncomingMessage, res: http.ServerResponse, id:
   const stat = fs.statSync(found.file)
   const range = req.headers.range
   const type = 'audio/webm'
+  const downloadHeaders: Record<string, string> = {}
+  if (download) {
+    const fileName = recordings.getDownloadFileName(id, part)
+    const fallback = fileName.replace(/[^\x20-\x7E]/g, '_').replace(/["\\]/g, '_')
+    downloadHeaders['Content-Disposition'] = `attachment; filename="${fallback}"; filename*=UTF-8''${encodeURIComponent(fileName)}`
+  }
   if (typeof range == 'string') {
     const match = /bytes=(\d*)-(\d*)/.exec(range)
     let start = match ? Number(match[1] || 0) : 0
@@ -891,6 +957,7 @@ const serveRecording = (req: http.IncomingMessage, res: http.ServerResponse, id:
       'Accept-Ranges': 'bytes',
       'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff',
+      ...downloadHeaders,
     })
     if (req.method == 'HEAD') {
       res.end()
@@ -905,6 +972,7 @@ const serveRecording = (req: http.IncomingMessage, res: http.ServerResponse, id:
     'Accept-Ranges': 'bytes',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
+    ...downloadHeaders,
   })
   if (req.method == 'HEAD') {
     res.end()
@@ -1005,6 +1073,71 @@ const serveCachedAudio = (req: http.IncomingMessage, res: http.ServerResponse, f
   fs.createReadStream(found.file).pipe(res)
 }
 
+// 证书安装引导页（辅助 HTTP 端口，手机未信任自签证书时也能打开）
+const serveCertInstallPage = (res: http.ServerResponse) => {
+  if (!certInfo) {
+    sendText(res, 503, '证书尚未就绪')
+    return
+  }
+  const html = certs.renderCertInstallPage({
+    bundle: certInfo,
+    joinUrl: buildJoinUrl(currentPort, auth.getTicket()),
+    fixedUrl: buildFixedUrl(currentPort),
+  })
+  res.writeHead(200, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  })
+  res.end(html)
+}
+
+// CA 证书下载：Android 用 crt，iOS 用 mobileconfig 描述文件
+const serveCertDownload = (req: http.IncomingMessage, res: http.ServerResponse, isMobile: boolean) => {
+  if (!certInfo) {
+    sendText(res, 503, '证书尚未就绪')
+    return
+  }
+  const body = Buffer.from(isMobile ? certInfo.mobileConfig : certInfo.caCert, 'utf8')
+  res.writeHead(200, {
+    'Content-Type': isMobile ? 'application/x-apple-aspen-config' : 'application/x-x509-ca-cert',
+    'Content-Length': body.length,
+    'Content-Disposition': `attachment; filename="${isMobile ? 'lx-music-ktv-ca.mobileconfig' : 'lx-music-ktv-ca.crt'}"`,
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  })
+  if (req.method == 'HEAD') {
+    res.end()
+    return
+  }
+  res.end(body)
+}
+
+// 生成的大屏 APK 安装包下载：只暴露按文件名校验过的安装包
+const serveScreenApkDownload = (req: http.IncomingMessage, res: http.ServerResponse, fileName: string) => {
+  const filePath = getScreenApkFilePath(fileName)
+  let stat: fs.Stats | null = null
+  try {
+    stat = filePath ? fs.statSync(filePath) : null
+  } catch {}
+  if (!stat || !stat.isFile()) {
+    sendText(res, 404, 'Not Found')
+    return
+  }
+  res.writeHead(200, {
+    'Content-Type': 'application/vnd.android.package-archive',
+    'Content-Length': stat.size,
+    'Content-Disposition': `attachment; filename="${fileName}"`,
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  })
+  if (req.method == 'HEAD') {
+    res.end()
+    return
+  }
+  fs.createReadStream(filePath).pipe(res)
+}
+
 const handleRequest = (req: http.IncomingMessage, res: http.ServerResponse) => {
   const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`)
   let pathname: string
@@ -1015,22 +1148,62 @@ const handleRequest = (req: http.IncomingMessage, res: http.ServerResponse) => {
     return
   }
 
-  if (pathname == '/') {
-    res.writeHead(302, { Location: '/ktv/screen' })
-    res.end()
-    return
-  }
   if (pathname == '/favicon.ico') {
     res.writeHead(204)
     res.end()
     return
   }
-  if (pathname == '/ktv') {
-    res.writeHead(302, { Location: '/ktv/' })
+
+  // 最短对外入口：/ 手机点歌、/s 大屏、/c 证书安装页、/m iOS 描述文件、/a Android 证书、/d 大屏 APK 下载
+  if (pathname == '/') {
+    serveStatic(res, '/index.html')
+    return
+  }
+  if (pathname == '/s' || pathname == '/s/') {
+    serveStatic(res, '/screen.html')
+    return
+  }
+  if (pathname == '/c' || pathname == '/c/') {
+    serveCertInstallPage(res)
+    return
+  }
+  if ((req.method == 'GET' || req.method == 'HEAD')) {
+    if (pathname == '/m' || pathname == '/m/') {
+      serveCertDownload(req, res, true)
+      return
+    }
+    if (pathname == '/a' || pathname == '/a/') {
+      serveCertDownload(req, res, false)
+      return
+    }
+    if (pathname == '/d' || pathname == '/d/') {
+      const fileName = getCurrentScreenApkFileName()
+      if (!fileName) {
+        sendText(res, 404, 'Not Found')
+        return
+      }
+      serveScreenApkDownload(req, res, fileName)
+      return
+    }
+  }
+
+  // 兼容旧地址：统一跳转到最短入口
+  if (pathname == API_PREFIX || pathname == `${API_PREFIX}/`) {
+    res.writeHead(302, { Location: `/${url.search}` })
     res.end()
     return
   }
-  if (!pathname.startsWith(`${API_PREFIX}/`) && pathname != API_PREFIX) {
+  if (pathname == `${API_PREFIX}/screen` || pathname == `${API_PREFIX}/screen/`) {
+    res.writeHead(302, { Location: `/s${url.search}` })
+    res.end()
+    return
+  }
+  if (pathname == `${API_PREFIX}/cert` || pathname == `${API_PREFIX}/cert/`) {
+    res.writeHead(302, { Location: `/c${url.search}` })
+    res.end()
+    return
+  }
+  if (!pathname.startsWith(`${API_PREFIX}/`)) {
     sendText(res, 404, 'Not Found')
     return
   }
@@ -1044,79 +1217,15 @@ const handleRequest = (req: http.IncomingMessage, res: http.ServerResponse) => {
     return
   }
 
-  // 电视/投影大屏入口
-  if (subPath == '/screen' || subPath == '/screen/') {
-    serveStatic(res, '/screen.html')
-    return
-  }
-
-  // 证书安装引导页（辅助 HTTP 端口，手机未信任自签证书时也能打开）
-  if (subPath == '/cert' || subPath == '/cert/') {
-    if (!certInfo) {
-      sendText(res, 503, '证书尚未就绪')
-      return
-    }
-    const html = certs.renderCertInstallPage({
-      bundle: certInfo,
-      joinUrl: buildJoinUrl(currentPort, auth.getTicket()),
-      fixedUrl: buildFixedUrl(currentPort),
-    })
-    res.writeHead(200, {
-      'Content-Type': 'text/html; charset=utf-8',
-      'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff',
-    })
-    res.end(html)
-    return
-  }
-
-  // CA 证书下载：Android 用 crt，iOS 用 mobileconfig 描述文件
+  // 兼容旧的证书下载地址
   if ((subPath == '/ca.crt' || subPath == '/ca.mobileconfig') && (req.method == 'GET' || req.method == 'HEAD')) {
-    if (!certInfo) {
-      sendText(res, 503, '证书尚未就绪')
-      return
-    }
-    const isMobile = subPath == '/ca.mobileconfig'
-    const body = Buffer.from(isMobile ? certInfo.mobileConfig : certInfo.caCert, 'utf8')
-    res.writeHead(200, {
-      'Content-Type': isMobile ? 'application/x-apple-aspen-config' : 'application/x-x509-ca-cert',
-      'Content-Length': body.length,
-      'Content-Disposition': `attachment; filename="${isMobile ? 'lx-music-ktv-ca.mobileconfig' : 'lx-music-ktv-ca.crt'}"`,
-      'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff',
-    })
-    if (req.method == 'HEAD') {
-      res.end()
-      return
-    }
-    res.end(body)
+    serveCertDownload(req, res, subPath == '/ca.mobileconfig')
     return
   }
 
-  // 生成的大屏 APK 安装包下载：只暴露按文件名校验过的安装包
+  // 兼容旧的大屏 APK 下载地址
   if (subPath.startsWith('/apk/') && (req.method == 'GET' || req.method == 'HEAD')) {
-    const fileName = subPath.slice('/apk/'.length)
-    const filePath = getScreenApkFilePath(fileName)
-    let stat: fs.Stats | null = null
-    try {
-      stat = filePath ? fs.statSync(filePath) : null
-    } catch {}
-    if (!stat || !stat.isFile()) {
-      sendText(res, 404, 'Not Found')
-      return
-    }
-    res.writeHead(200, {
-      'Content-Type': 'application/vnd.android.package-archive',
-      'Content-Length': stat.size,
-      'Content-Disposition': `attachment; filename="${fileName}"`,
-      'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff',
-    })
-    if (req.method == 'HEAD') {
-      res.end()
-      return
-    }
-    fs.createReadStream(filePath).pipe(res)
+    serveScreenApkDownload(req, res, subPath.slice('/apk/'.length))
     return
   }
 
@@ -1234,14 +1343,22 @@ const handleRequest = (req: http.IncomingMessage, res: http.ServerResponse) => {
     return
   }
 
-  // 录音回放
+  // 录音回放/下载：/recording/:id 为人声轨，/recording/:id/accompaniment 为伴奏轨；本机桌面端可直接访问
   if (subPath.startsWith('/recording/') && (req.method == 'GET' || req.method == 'HEAD')) {
-    const token = getToken(req, url)
-    if (!auth.verifyToken(token)) {
-      sendText(res, 401, 'Unauthorized')
-      return
+    if (!isLocalRequest(req)) {
+      const token = getToken(req, url)
+      if (!auth.verifyToken(token)) {
+        sendText(res, 401, 'Unauthorized')
+        return
+      }
     }
-    serveRecording(req, res, decodeURIComponent(subPath.slice('/recording/'.length)))
+    const download = url.searchParams.get('download') == '1'
+    const rest = subPath.slice('/recording/'.length)
+    if (rest.endsWith('/accompaniment')) {
+      serveRecording(req, res, decodeURIComponent(rest.slice(0, -'/accompaniment'.length)), 'accompaniment', download)
+    } else {
+      serveRecording(req, res, decodeURIComponent(rest), 'voice', download)
+    }
     return
   }
 
@@ -1257,7 +1374,8 @@ const getRequestPathname = (req: http.IncomingMessage) => {
 }
 
 const isCertInstallPath = (pathname: string) => {
-  return pathname == '/ktv/cert' || pathname == '/ktv/cert/' || pathname == '/ktv/ca.crt' || pathname == '/ktv/ca.mobileconfig'
+  return pathname == '/c' || pathname == '/c/' || pathname == '/m' || pathname == '/a' ||
+    pathname == '/ktv/cert' || pathname == '/ktv/cert/' || pathname == '/ktv/ca.crt' || pathname == '/ktv/ca.mobileconfig'
 }
 
 // HTTP 跳转目标：优先对外域名；辅助 HTTP 端口上的请求需要把端口替换为 HTTPS 主端口
@@ -1357,7 +1475,6 @@ const closeServer = async(server: net.Server): Promise<void> => new Promise((res
 })
 
 const setupRealtime = () => {
-  phoneMic.setScreenBroadcaster(broadcastBinaryToScreens)
   wss = new WebSocketServer({ noServer: true })
   wss.on('connection', (client) => {
     ;(client as any).isAlive = true
@@ -1365,10 +1482,7 @@ const setupRealtime = () => {
       ;(client as any).isAlive = true
     })
     client.on('message', (raw, isBinary) => {
-      if (isBinary) {
-        phoneMic.handleAudioFrame(client, raw)
-        return
-      }
+      if (isBinary) return
       const text = Array.isArray(raw)
         ? Buffer.concat(raw).toString('utf8')
         : Buffer.isBuffer(raw)
@@ -1382,14 +1496,7 @@ const setupRealtime = () => {
       }
       if (message?.type == 'ping') {
         client.send(JSON.stringify({ type: 'pong', data: Date.now() }))
-        return
       }
-      if (message?.type == 'micStart' || message?.type == 'micStop') {
-        phoneMic.handleControl(client, message)
-      }
-    })
-    client.on('close', () => {
-      phoneMic.handleClose(client)
     })
     client.send(JSON.stringify({ type: 'snapshot', data: session.getSnapshot() }))
   })
@@ -1403,6 +1510,8 @@ const setupRealtime = () => {
       client.ping()
     })
   }, 30000)
+  if (syncTimer) clearInterval(syncTimer)
+  syncTimer = setInterval(broadcastPlaybackSync, 200)
 }
 
 // 辅助 HTTP 服务：仅证书安装引导页与本机内部音频资源；优先紧跟主端口，冲突则顺延或由系统分配
@@ -1552,8 +1661,6 @@ const startCertRenewTimer = () => {
 }
 
 const handleStopServer = async() => {
-  phoneMic.setScreenBroadcaster(null)
-  phoneMic.reset()
   if (certRenewTimer) {
     clearInterval(certRenewTimer)
     certRenewTimer = null
@@ -1561,6 +1668,10 @@ const handleStopServer = async() => {
   if (heartbeatTimer) {
     clearInterval(heartbeatTimer)
     heartbeatTimer = null
+  }
+  if (syncTimer) {
+    clearInterval(syncTimer)
+    syncTimer = null
   }
   if (wss) {
     for (const client of wss.clients) client.close()
@@ -1665,7 +1776,6 @@ export const startServer = async(port: string, bindLan: boolean): Promise<LX.Ktv
     }
   }
   if (status.status) await handleStopServer()
-  phoneMic.reset()
   resetBridge()
   stems.reset()
 

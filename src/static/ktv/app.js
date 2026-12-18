@@ -58,6 +58,16 @@
     hotLoading: false,
     // 歌词字号档位与偏移（秒）
     lyric: { font: 1, offset: 0 },
+    // 歌词页：当前歌曲歌词、渲染节点与高亮状态
+    lyricsView: {
+      queueId: '',
+      lines: [],
+      nodes: [],
+      activeLine: -1,
+      activeWord: -1,
+      userScrollAt: 0,
+      programmaticScrollAt: 0,
+    },
     // 演唱声态：original 原唱 / cut 伴唱 / guide 导唱
     vocal: { mode: 'original', guideLevel: 0.3 },
     // 升降调（半音），0 为原调
@@ -66,29 +76,39 @@
     mic: { volume: 1, muted: false, musicVolume: 1 },
     // 麦克风混响预设：off / bright / warm / hall
     reverb: 'off',
-    // 手机当话筒：采集状态、Worklet 节点与发送统计
-    phoneMic: {
-      active: false,
-      starting: false,
+    // 手机音频采集：本地监听与手机麦克风录音共用 AudioContext / MediaStream
+    capture: {
       ctx: null,
       stream: null,
       source: null,
-      node: null,
-      sampleRate: 0,
-      seq: 0,
-      frames: 0,
-      dropped: 0,
-      rms: 0,
-      levelShown: 0,
-      lastLevelPaint: 0,
       wakeLock: null,
-      // 手机本地监听：手机本机实时播放麦克风声音（零网络延迟），建议戴耳机
+      sessionPromise: null,
+      // 本地监听：手机本机实时播放麦克风声音（零网络延迟），建议戴耳机
       monitorEnabled: false,
+      monitorStarting: false,
       monitorVolume: 0.8,
       monitorGain: null,
+      // 独立启动/停止序号，避免权限等待期间的取消/重开产生竞态
+      monitorSeq: 0,
+      // 手机麦克风录音：按主机统一下发的开始时间在本地录制，停止后上传人声轨
+      recording: false,
+      recordRecorder: null,
+      recordChunks: [],
+      recordMime: '',
+      recordInfo: null,
+      recordTimer: null,
+      recordStartedAt: 0,
+      recordSeq: 0,
+      recordStopping: false,
+      // 本机发起的录音请求是否仍处于待主机确认/待开唱状态
+      pendingStart: false,
     },
-    // 录音：主机是否正在录音 + 录音列表
+    // 每台手机独立的本机播放歌曲开关（仅影响当前这台手机）
+    phoneMusicEnabled: false,
+    // 录音：主机是否正在录音 + 当前录音信息 + 录音来源（phone/desktop）+ 录音列表
     recording: false,
+    recordingInfo: null,
+    recordSource: 'desktop',
     // 当前歌曲伴奏分轨处理进度
     stem: null,
     // 当前歌曲与已点队列各歌曲的伴奏分轨进度（按 musicId 索引）
@@ -105,9 +125,20 @@
     playbackClientId: '',
     audio: null,
     audioQueueId: null,
+    audioPlayUrl: '',
     audioPendingSeek: 0,
     audioBlocked: false,
     audioSeekGuardAt: 0,
+    // 实时播放进度时钟（由主机 WS 下发）与本地对齐状态
+    playbackSync: null,
+    playbackSyncOffset: null,
+    // 网络时钟同步：通过 ping/pong RTT 估算本机与服务器的时钟差，抵消网络延迟
+    clockOffset: null,
+    clockRtt: 0,
+    pingSentAt: 0,
+    pongSamples: [],
+    audioLastAlignSeekAt: 0,
+    audioRateAdjusting: false,
     audioSinkId: '',
     soundDevicesSupported: false,
     soundDevices: [],
@@ -156,27 +187,35 @@
     dom.sheetStem = $('sheet-stem')
 
     dom.tabSearch = $('tab-search')
+    dom.tabLyrics = $('tab-lyrics')
     dom.tabHot = $('tab-hot')
     dom.tabQueue = $('tab-queue')
     dom.tabHistory = $('tab-history')
     dom.tabFav = $('tab-fav')
     dom.tabRecord = $('tab-record')
-    dom.tabMic = $('tab-mic')
-    dom.panelMic = $('panel-mic')
-    dom.phoneMicState = $('phone-mic-state')
-    dom.btnPhoneMic = $('btn-phone-mic')
-    dom.phoneMicLevelFill = $('phone-mic-level-fill')
-    dom.phoneMicTip = $('phone-mic-tip')
+    dom.panelRecord = $('panel-record')
+    dom.recordSourceSeg = $('record-source-seg')
+    dom.recordSourceBtns = dom.recordSourceSeg ? Array.prototype.slice.call(dom.recordSourceSeg.querySelectorAll('[data-record-source]')) : []
+    dom.recordHint = $('record-hint')
+    dom.phoneMonitorState = $('phone-monitor-state')
+    dom.phoneMonitorTip = $('phone-monitor-tip')
     dom.btnPhoneMonitor = $('btn-phone-monitor')
     dom.phoneMonitorVolume = $('phone-monitor-volume')
     dom.phoneMonitorVolumeVal = $('phone-monitor-volume-val')
+    dom.btnPhoneMusic = $('btn-phone-music')
+    dom.phoneMusicTip = $('phone-music-tip')
     dom.queueBadge = $('queue-badge')
-    dom.panelRecord = $('panel-record')
     dom.recordings = $('recordings')
     dom.recordCount = $('record-count')
     dom.btnRecord = $('btn-record')
     dom.effectSeg = $('effect-seg')
     dom.panelSearch = $('panel-search')
+    dom.panelLyrics = $('panel-lyrics')
+    dom.lyricsTitle = $('lyrics-title')
+    dom.lyricsState = $('lyrics-state')
+    dom.lyricsView = $('lyrics-view')
+    dom.lyricsList = $('lyrics-list')
+    dom.lyricsEmpty = $('lyrics-empty')
     dom.panelHot = $('panel-hot')
     dom.panelQueue = $('panel-queue')
     dom.panelHistory = $('panel-history')
@@ -617,10 +656,12 @@
         app.joinRetryTimer = null
       }
       if (data.session) app.snapshot = data.session
+      if (data.session && data.session.sync) refreshPlaybackSync(data.session.sync)
       showMain()
       render()
+      syncAudio()
       connectWs()
-      if (history.replaceState) history.replaceState(null, '', '/ktv/')
+      if (history.replaceState) history.replaceState(null, '', '/')
     }).catch(function (err) {
       // 静默进入由调用方（ensureJoined）负责提示，这里继续向上抛出
       if (silent) throw err
@@ -633,8 +674,10 @@
   function loadSession() {
     return api('/session').then(function (session) {
       app.snapshot = session
+      if (session && session.sync) refreshPlaybackSync(session.sync)
       showMain()
       render()
+      syncAudio()
       connectWs()
     })
   }
@@ -643,7 +686,9 @@
   function refreshSession() {
     return api('/session').then(function (session) {
       app.snapshot = session
+      if (session && session.sync) refreshPlaybackSync(session.sync)
       render()
+      syncAudio()
       scheduleSnapshotSave()
     }).catch(function (err) {
       if (err && err.code === 'network') markConnectionLost()
@@ -721,7 +766,7 @@
   }
 
   function closeWs() {
-    if (app.phoneMic.active || app.phoneMic.starting) stopPhoneMic(true)
+    if (app.capture.recording || app.capture.recordRecorder || app.capture.recordTimer) void stopPhoneLocalRecorder(true)
     app.wsConnected = false
     if (app.retryTimer) {
       clearTimeout(app.retryTimer)
@@ -752,6 +797,36 @@
     }).catch(function () {})
   }
 
+  // 通过 WebSocket ping/pong 测量 RTT，估算本机与服务器的时钟差（本地时间 - 服务器时间）
+  function handleClockPong(serverTime) {
+    var sentAt = app.pingSentAt
+    app.pingSentAt = 0
+    var now = Date.now()
+    var ts = Number(serverTime)
+    if (!sentAt || !isFinite(ts) || ts <= 0) return
+    var rtt = Math.max(0, now - sentAt)
+    var offset = sentAt - ts + rtt / 2
+    app.pongSamples.push({ rtt: rtt, offset: offset })
+    if (app.pongSamples.length > 8) app.pongSamples.shift()
+    var best = app.pongSamples[0]
+    for (var i = 1; i < app.pongSamples.length; i++) {
+      if (app.pongSamples[i].rtt < best.rtt) best = app.pongSamples[i]
+    }
+    app.clockOffset = best.offset
+    app.clockRtt = best.rtt
+  }
+
+  function sendClockPing() {
+    var ws = app.ws
+    if (!ws || ws.readyState !== 1) return
+    var now = Date.now()
+    if (app.pingSentAt && now - app.pingSentAt < 1500) return
+    app.pingSentAt = now
+    try {
+      ws.send(JSON.stringify({ type: 'ping' }))
+    } catch (e) {}
+  }
+
   function connectWs() {
     if (!app.token) return
     closeWs()
@@ -763,7 +838,8 @@
       app.retry = 0
       app.online = true
       setConnectionState('online')
-      renderPhoneMicControl()
+      renderPhoneAudioControl()
+      sendClockPing()
       // 重连后主动拉取一次会话，避免按钮停留在断线前的旧状态
       refreshSession()
       refreshIndexCounts()
@@ -781,14 +857,14 @@
       handleWsMessage(message)
     }
     ws.onclose = function () {
-      if (app.phoneMic.active || app.phoneMic.starting) stopPhoneMic(true)
+      if (app.capture.recording || app.capture.recordRecorder || app.capture.recordTimer) void stopPhoneLocalRecorder(true)
       app.ws = null
       app.wsConnected = false
       if (!app.token) return
       app.online = navigator.onLine !== false
       app.retry += 1
       setConnectionState(app.online ? 'reconnecting' : 'offline')
-      renderPhoneMicControl()
+      renderPhoneAudioControl()
       var delay = Math.min(MAX_RETRY_DELAY, 1000 * Math.pow(2, app.retry - 1))
       scheduleReconnect(delay)
     }
@@ -800,16 +876,27 @@
     switch (message.type) {
       case 'snapshot':
         app.snapshot = message.data
+        refreshPlaybackSync(message.data && message.data.sync)
         render()
+        syncAudio()
         scheduleSnapshotSave()
+        break
+      case 'pong':
+        handleClockPong(message.data)
+        break
+      case 'sync':
+        refreshPlaybackSync(message.data)
         break
       case 'state':
         app.snapshot.state = message.data
         renderNowPlaying()
+        syncAudio()
         break
       case 'nowPlaying':
         app.snapshot.nowPlaying = message.data || null
         renderNowPlaying()
+        syncAudio()
+        syncLyricsForCurrent()
         scheduleSnapshotSave()
         break
       case 'queue':
@@ -864,6 +951,7 @@
           app.snapshot.musicVolume = app.mic.musicVolume
         }
         renderMicControls()
+        syncAudio()
         scheduleSnapshotSave()
         break
       case 'reverb':
@@ -872,12 +960,17 @@
         renderReverbControl()
         scheduleSnapshotSave()
         break
-      case 'recording':
-        app.recording = !!(message.data && message.data.recording)
+      case 'recording': {
+        var wasRecording = app.recording
+        var recordingData = message.data || {}
+        app.recording = !!recordingData.recording
+        app.recordingInfo = app.recording ? (recordingData.info || null) : null
+        handleRecordingBroadcast(app.recording, app.recordingInfo, wasRecording)
         renderRecordControl()
         // 刚录完一首：若已打开录音页就顺手刷新列表
         if (!app.recording && app.recordingsLoaded) loadRecordings(true)
         break
+      }
       case 'recordings':
         // 录音文件保存完成：已打开录音页时刷新，避免停止瞬间列表还没写完
         if (app.recordingsLoaded) loadRecordings(true)
@@ -929,12 +1022,6 @@
         break
       case 'notice':
         toast(message.data && message.data.text)
-        break
-      case 'phoneMicError':
-        var phoneMicErrorText = (message.data && message.data.message) || '手机话筒启动失败'
-        toast(phoneMicErrorText)
-        if (app.phoneMic.active || app.phoneMic.starting) stopPhoneMic(true)
-        setPhoneMicTip(phoneMicErrorText, true)
         break
     }
   }
@@ -1014,6 +1101,7 @@
     if (typeof app.snapshot.musicVolume === 'number') app.mic.musicVolume = app.snapshot.musicVolume
     if (app.snapshot.reverb) app.reverb = app.snapshot.reverb
     app.recording = !!app.snapshot.recording
+    app.recordingInfo = app.recording ? (app.snapshot.recordingInfo || null) : null
     app.stem = app.snapshot.stem || null
     app.stems = app.snapshot.stems || {}
     mergeStemReady(app.snapshot.stemReady)
@@ -1026,11 +1114,11 @@
     renderMicControls()
     renderReverbControl()
     renderRecordControl()
-    renderPhoneMicControl()
     renderNowPlaying()
     renderQueue()
     renderHistory()
     renderStemProgress()
+    syncLyricsForCurrent()
   }
 
   function formatStemView(stem) {
@@ -1088,6 +1176,191 @@
     var offset = Number(app.lyric && app.lyric.offset) || 0
     dom.lyricFontVal.textContent = ['偏小', '标准', '偏大'][font]
     dom.lyricOffsetVal.textContent = (offset > 0 ? '+' : '') + offset + 's'
+    if (dom.lyricsView) dom.lyricsView.dataset.font = String(font)
+  }
+
+  /* ---------- 歌词页 ---------- */
+
+  function getCurrentLyricQueueId() {
+    var nowPlaying = app.snapshot && app.snapshot.nowPlaying
+    return (nowPlaying && nowPlaying.queueId) || ''
+  }
+
+  function updateLyricsTitle() {
+    var nowPlaying = app.snapshot && app.snapshot.nowPlaying
+    var info = nowPlaying && nowPlaying.musicInfo
+    if (dom.lyricsTitle) dom.lyricsTitle.textContent = info ? (info.name || '歌词') : '歌词'
+    if (dom.lyricsState) dom.lyricsState.textContent = info && info.singer ? info.singer : ''
+  }
+
+  function setLyricsPanelEmpty(text) {
+    if (dom.lyricsEmpty) {
+      dom.lyricsEmpty.textContent = text
+      dom.lyricsEmpty.hidden = false
+    }
+    if (dom.lyricsView) dom.lyricsView.hidden = true
+  }
+
+  function syncLyricsForCurrent() {
+    var queueId = getCurrentLyricQueueId()
+    var view = app.lyricsView
+    if (!queueId) {
+      view.queueId = ''
+      view.lines = []
+      view.nodes = []
+      view.activeLine = -1
+      view.activeWord = -1
+      view.userScrollAt = 0
+      if (dom.lyricsList) dom.lyricsList.innerHTML = ''
+      if (dom.lyricsTitle) dom.lyricsTitle.textContent = '歌词'
+      if (dom.lyricsState) dom.lyricsState.textContent = ''
+      setLyricsPanelEmpty('点歌后这里会显示逐字歌词')
+      return
+    }
+    updateLyricsTitle()
+    if (queueId === view.queueId) return
+    loadLyrics(queueId)
+  }
+
+  function loadLyrics(queueId) {
+    var view = app.lyricsView
+    view.queueId = queueId
+    view.lines = []
+    view.nodes = []
+    view.activeLine = -1
+    view.activeWord = -1
+    view.userScrollAt = 0
+    if (dom.lyricsList) dom.lyricsList.innerHTML = ''
+    setLyricsPanelEmpty('歌词加载中…')
+    api('/lyric?queueId=' + encodeURIComponent(queueId)).then(function (data) {
+      if (app.lyricsView.queueId !== queueId) return
+      app.lyricsView.lines = (data && data.lines) || []
+      if (app.lyricsView.lines.length) {
+        renderLyricsLines()
+        updateLyricHighlight(true)
+        if (app.tab === 'lyrics') scrollLyricToLine(app.lyricsView.activeLine, false)
+      } else {
+        setLyricsPanelEmpty('这首歌暂时没有歌词，跟着旋律唱吧')
+      }
+    }).catch(function (err) {
+      if (app.lyricsView.queueId !== queueId) return
+      setLyricsPanelEmpty((err && err.message) || '歌词加载失败')
+    })
+  }
+
+  function renderLyricsLines() {
+    var view = app.lyricsView
+    if (!dom.lyricsList) return
+    dom.lyricsList.innerHTML = ''
+    view.nodes = []
+    if (dom.lyricsEmpty) dom.lyricsEmpty.hidden = true
+    if (dom.lyricsView) dom.lyricsView.hidden = false
+    view.lines.forEach(function (line, index) {
+      var lineEl = el('div', 'lyric-line')
+      lineEl.dataset.index = String(index)
+      var wordEls = []
+      if (line.words && line.words.length) {
+        line.words.forEach(function (word) {
+          var span = el('span', 'w', word.text)
+          lineEl.appendChild(span)
+          wordEls.push(span)
+        })
+      } else {
+        var span = el('span', 'w', line.text || '')
+        lineEl.appendChild(span)
+        wordEls.push(span)
+      }
+      lineEl.addEventListener('click', function () {
+        if (view.queueId !== getCurrentLyricQueueId()) return
+        var ms = Number(line.start) || 0
+        control('seek', Math.max(0, ms / 1000))
+      })
+      dom.lyricsList.appendChild(lineEl)
+      view.nodes.push({ lineEl: lineEl, wordEls: wordEls })
+    })
+  }
+
+  function scrollLyricToLine(index, smooth) {
+    var viewEl = dom.lyricsView
+    var node = app.lyricsView.nodes[index]
+    if (!viewEl || !node || viewEl.hidden) return
+    var viewRect = viewEl.getBoundingClientRect()
+    var lineRect = node.lineEl.getBoundingClientRect()
+    if (!viewRect.height) return
+    var target = viewEl.scrollTop + (lineRect.top + lineRect.height / 2) - (viewRect.top + viewRect.height / 2)
+    target = Math.max(0, target)
+    app.lyricsView.programmaticScrollAt = Date.now()
+    try {
+      viewEl.scrollTo({ top: target, behavior: smooth ? 'smooth' : 'auto' })
+    } catch (e) {
+      viewEl.scrollTop = target
+    }
+  }
+
+  // 歌词页当前播放时间：本机独立播放歌曲时直接用本机音频时间，否则用主机时钟+网络延迟补偿
+  function getLyricViewTime() {
+    var audio = app.audio
+    if (isPhoneMusicActive() && audio && app.audioQueueId && audio.readyState >= 1 && !audio.seeking) {
+      return Number(audio.currentTime) || 0
+    }
+    return getLiveSongProgress(getState().progress)
+  }
+
+  function updateLyricHighlight(force) {
+    var view = app.lyricsView
+    if (!view.lines.length) return
+    if (view.queueId !== getCurrentLyricQueueId()) return
+    var offset = Number(app.lyric && app.lyric.offset) || 0
+    var ms = (getLyricViewTime() + offset) * 1000
+    var lines = view.lines
+    var index = -1
+    for (var i = 0; i < lines.length; i++) {
+      if (ms < lines[i].start) break
+      index = i
+    }
+    if (index !== view.activeLine || force) {
+      for (var j = 0; j < view.nodes.length; j++) {
+        var node = view.nodes[j]
+        node.lineEl.classList.toggle('is-active', j === index)
+        node.lineEl.classList.toggle('is-past', j < index)
+        for (var k = 0; k < node.wordEls.length; k++) {
+          node.wordEls[k].classList.remove('is-sung')
+          node.wordEls[k].classList.remove('is-current')
+        }
+      }
+      view.activeLine = index
+      view.activeWord = -1
+      if (index >= 0 && app.tab === 'lyrics') {
+        var now = Date.now()
+        if (!view.userScrollAt || now - view.userScrollAt >= 4000) scrollLyricToLine(index, true)
+      }
+    }
+    if (index < 0) return
+    var words = lines[index].words || []
+    if (!words.length) return
+    var current = -1
+    for (var w = 0; w < words.length; w++) {
+      if (ms < words[w].start) break
+      current = w
+      if (ms < words[w].end) break
+    }
+    if (current === view.activeWord) return
+    view.activeWord = current
+    var nodeCurrent = view.nodes[index]
+    if (!nodeCurrent) return
+    for (var n = 0; n < nodeCurrent.wordEls.length; n++) {
+      nodeCurrent.wordEls[n].classList.toggle('is-sung', n <= current)
+      nodeCurrent.wordEls[n].classList.toggle('is-current', n === current)
+    }
+  }
+
+  function tickLyricsPage() {
+    var view = app.lyricsView
+    if (!view.userScrollAt) return
+    if (Date.now() - view.userScrollAt >= 4000) {
+      view.userScrollAt = 0
+      if (view.activeLine >= 0) scrollLyricToLine(view.activeLine, true)
+    }
   }
 
   function nearestGuideIndex(level) {
@@ -1185,8 +1458,12 @@
   }
 
   function isPhoneBrowserActive() {
-    // 手机端不参与发声：只有电脑与电视大屏浏览器可以出声
+    // 手机不作为主发声/进度上报端；每台手机是否跟随播放歌曲由本机独立开关控制
     return false
+  }
+
+  function isPhoneMusicActive() {
+    return !!app.phoneMusicEnabled && !!app.token && phoneMusicSupported()
   }
 
   function supportsOutputDeviceSelect() {
@@ -1225,11 +1502,11 @@
     updateOutputDeviceSelect()
     if (dom.outputHint) {
       if (owner === 'desktop') {
-        dom.outputHint.textContent = '当前由电脑播放器发声；手机不发声。'
+        dom.outputHint.textContent = '当前由电脑播放器发声；手机默认不发声，可在下方单独开启本机播放歌曲。'
       } else if (owner === 'both') {
-        dom.outputHint.textContent = '当前电脑与大屏浏览器同时发声；手机不发声。'
+        dom.outputHint.textContent = '当前电脑与大屏浏览器同时发声；手机默认不发声，可在下方单独开启本机播放歌曲。'
       } else {
-        dom.outputHint.textContent = '当前由大屏浏览器发声；手机不发声。'
+        dom.outputHint.textContent = '当前由大屏浏览器发声；手机默认不发声，可在下方单独开启本机播放歌曲。'
       }
     }
   }
@@ -1299,6 +1576,149 @@
     reportProgress()
   }
 
+  // 实时播放进度时钟：记录主机下发的进度与本地接收时刻，供音频对齐与进度条显示
+  function refreshPlaybackSync(data) {
+    if (!data || typeof data !== 'object') return
+    var queueId = typeof data.queueId === 'string' ? data.queueId : ''
+    var status = data.status === 'playing' ? 'playing' : data.status === 'paused' ? 'paused' : 'stoped'
+    var progress = Number(data.progress)
+    if (!isFinite(progress) || progress < 0) progress = 0
+    var duration = Number(data.duration)
+    if (!isFinite(duration) || duration < 0) duration = 0
+    // 用主机时间戳换算到本机时钟：优先使用 ping/pong 测得的时钟差（含网络延迟补偿），
+    // 还未测出时退化为最小单程延迟样本，避免网络抖动造成进度回跳
+    var arrivedAt = Date.now()
+    var serverAt = Number(data.at)
+    var offset = 0
+    if (isFinite(serverAt) && serverAt > 0) {
+      if (app.clockOffset != null) {
+        offset = app.clockOffset
+        app.playbackSyncOffset = offset
+      } else {
+        var sample = arrivedAt - serverAt
+        if (app.playbackSyncOffset == null) app.playbackSyncOffset = sample
+        else if (sample < app.playbackSyncOffset) app.playbackSyncOffset = sample
+        else app.playbackSyncOffset += 0.05
+        offset = app.playbackSyncOffset
+      }
+      app.playbackSync = {
+        queueId: queueId,
+        status: status,
+        progress: progress,
+        duration: duration,
+        at: serverAt + offset,
+        playbackOwner: data.playbackOwner || 'desktop',
+      }
+    } else {
+      app.playbackSyncOffset = null
+      app.playbackSync = {
+        queueId: queueId,
+        status: status,
+        progress: progress,
+        duration: duration,
+        at: arrivedAt,
+        playbackOwner: data.playbackOwner || 'desktop',
+      }
+    }
+    var state = app.snapshot && app.snapshot.state
+    var nowPlaying = app.snapshot && app.snapshot.nowPlaying
+    if (state && nowPlaying && nowPlaying.queueId === queueId) {
+      state.progress = progress
+      state.duration = duration || state.duration
+      state.status = status
+      updatePlaybackProgressUi(progress, duration || state.duration)
+    }
+    alignPhoneMusicAudio()
+  }
+
+  function getSyncTargetProgress() {
+    var sync = app.playbackSync
+    if (!sync || !sync.queueId) return null
+    var progress = sync.progress
+    if (sync.status === 'playing') progress += Math.max(0, Date.now() - sync.at) / 1000
+    if (sync.duration > 0) progress = Math.min(sync.duration, Math.max(0, progress))
+    return Math.max(0, progress)
+  }
+
+  // 当前歌曲的实时进度（无同步时钟时回退到传入值）
+  function getLiveSongProgress(fallback) {
+    var sync = app.playbackSync
+    var nowPlaying = app.snapshot && app.snapshot.nowPlaying
+    if (sync && sync.queueId && nowPlaying && sync.queueId === nowPlaying.queueId) {
+      var target = getSyncTargetProgress()
+      if (target != null) return target
+    }
+    return Number(fallback) || 0
+  }
+
+  function updatePlaybackProgressUi(progress, duration) {
+    var state = getState()
+    if (!duration) duration = Number(state.duration) || 0
+    var clamped = Math.max(0, Math.min(progress || 0, duration || Infinity))
+    var percent = duration ? Math.min(100, clamped / duration * 100) : 0
+    if (dom.heroProgress) dom.heroProgress.style.width = percent + '%'
+    if (dom.heroCur) dom.heroCur.textContent = formatTime(clamped)
+    if (dom.heroDur) dom.heroDur.textContent = formatTime(duration)
+    if (dom.seekCur) dom.seekCur.textContent = formatTime(clamped)
+    if (dom.seekDur) dom.seekDur.textContent = formatTime(duration)
+    if (!app.seekDragging && dom.seekInput) dom.seekInput.value = duration ? String(Math.round(percent)) : '0'
+  }
+
+  function setAudioPlaybackRate(audio, rate) {
+    var next = Math.round(rate * 1000) / 1000
+    var current = Number(audio.playbackRate) || 1
+    if (Math.abs(current - next) < 0.0005) return
+    try { audio.playbackRate = next } catch (e) {}
+  }
+
+  // 把本机音乐播放进度对齐到主机实时进度：偏差大时跳转（带冷却避免频繁 seek 卡顿），
+  // 偏差较小时用小幅速率修正平滑追上，并带回差避免速率反复切换
+  function alignPhoneMusicAudio() {
+    if (!isPhoneMusicActive()) return
+    var audio = app.audio
+    if (!audio || !app.audioQueueId) return
+    var sync = app.playbackSync
+    if (!sync || !sync.queueId || sync.queueId !== app.audioQueueId) return
+    if (audio.readyState < 1) return
+    var target = getSyncTargetProgress()
+    if (target == null) return
+    var now = Date.now()
+    if (sync.status !== 'playing') {
+      if (audio.paused && !audio.seeking && Math.abs((Number(audio.currentTime) || 0) - target) > 0.25 && now - app.audioLastAlignSeekAt > 600) {
+        try {
+          audio.currentTime = target
+          app.audioLastAlignSeekAt = now
+        } catch (e) {}
+      }
+      app.audioRateAdjusting = false
+      setAudioPlaybackRate(audio, 1)
+      return
+    }
+    if (audio.paused || audio.seeking || audio.readyState < 2) return
+    if (now - app.audioLastAlignSeekAt < 1200) return
+    var drift = (Number(audio.currentTime) || 0) - target
+    var abs = Math.abs(drift)
+    if (abs > 0.25) {
+      try {
+        audio.currentTime = Math.max(0, target)
+        app.audioLastAlignSeekAt = now
+      } catch (e) {}
+      app.audioRateAdjusting = false
+      setAudioPlaybackRate(audio, 1)
+      return
+    }
+    if (abs > (app.audioRateAdjusting ? 0.02 : 0.05)) {
+      app.audioRateAdjusting = true
+      var rate = 1 - drift * 0.35
+      if (rate > 1.04) rate = 1.04
+      if (rate < 0.96) rate = 0.96
+      setAudioPlaybackRate(audio, rate)
+    } else if (app.audioRateAdjusting) {
+      app.audioRateAdjusting = false
+      setAudioPlaybackRate(audio, 1)
+    }
+  }
+
   function ensureAudio() {
     if (app.audio) return app.audio
     var audio = new Audio()
@@ -1307,9 +1727,12 @@
       if (app.audioPendingSeek > 0) {
         var target = app.audioPendingSeek
         app.audioPendingSeek = 0
+        var live = getLiveSongProgress(target)
+        if (live != null) target = live
         try {
           if (isFinite(audio.duration) && audio.duration > 0) target = Math.min(target, Math.max(0, audio.duration - 0.2))
           audio.currentTime = target
+          app.audioLastAlignSeekAt = Date.now()
         } catch (e) {}
       }
     })
@@ -1319,11 +1742,16 @@
     audio.addEventListener('play', function () {
       app.audioBlocked = false
     })
+    audio.addEventListener('playing', function () {
+      app.audioLastAlignSeekAt = 0
+      app.audioRateAdjusting = false
+      alignPhoneMusicAudio()
+    })
     audio.addEventListener('pause', function () {
       if (!audio.ended) reportProgress()
     })
     audio.addEventListener('error', function () {
-      if (isPhoneBrowserActive()) toast('音频加载失败，请检查网络后重试')
+      if (isPhoneMusicActive()) toast('音频加载失败，请检查网络后重试')
     })
     app.audio = audio
     applyAudioSinkId(audio)
@@ -1332,33 +1760,54 @@
 
   function applyAudioVolume(audio, state) {
     var volume = typeof state.volume === 'number' ? state.volume : 100
-    audio.volume = state.mute ? 0 : Math.max(0, Math.min(1, volume / 100))
+    var base = Math.max(0, Math.min(1, volume / 100))
+    var musicVolume = typeof app.mic.musicVolume === 'number' ? app.mic.musicVolume : 1
+    var target = base * Math.max(0, Math.min(1, musicVolume))
+    audio.volume = state.mute ? 0 : target
   }
 
-  // 把主机的播放状态/进度同步到本机 <audio>（仅本机浏览器发声时生效）
+  // 把主机的播放状态/进度同步到本机 <audio>（仅本机独立开启“播放歌曲音乐”时生效）
   function syncAudio() {
     renderOutputControls()
     var snapshot = app.snapshot
-    if (!isPhoneBrowserActive()) {
+    if (!isPhoneMusicActive()) {
       if (app.audio && !app.audio.paused) app.audio.pause()
+      if (app.audio) {
+        app.audioRateAdjusting = false
+        setAudioPlaybackRate(app.audio, 1)
+      }
       app.audioQueueId = null
+      app.audioPlayUrl = ''
       return
     }
     if (!snapshot) return
     var playUrl = snapshot.playUrl || ''
     var nowPlaying = snapshot.nowPlaying
     var queueId = (nowPlaying && nowPlaying.queueId) || ''
-    if (!playUrl) {
+    if (!playUrl || !queueId) {
       if (app.audio && !app.audio.paused) app.audio.pause()
+      if (app.audio) {
+        app.audioRateAdjusting = false
+        setAudioPlaybackRate(app.audio, 1)
+      }
+      app.audioQueueId = null
+      app.audioPlayUrl = ''
       return
     }
     if (!app.token) return
     var audio = ensureAudio()
     var state = getState()
     applyAudioVolume(audio, state)
-    if (app.audioQueueId !== queueId) {
+    if (app.audioQueueId !== queueId || app.audioPlayUrl !== playUrl) {
+      var changedQueue = app.audioQueueId !== queueId
+      var currentAt = Number(audio.currentTime) || 0
       app.audioQueueId = queueId
-      app.audioPendingSeek = Number(state.progress) > 1 ? Number(state.progress) : 0
+      app.audioPlayUrl = playUrl
+      var fallbackProgress = Number(state.progress) > 1 ? Number(state.progress) : (changedQueue ? 0 : currentAt)
+      var resumeAt = getLiveSongProgress(fallbackProgress)
+      app.audioPendingSeek = resumeAt > 0 ? resumeAt : 0
+      app.audioRateAdjusting = false
+      setAudioPlaybackRate(audio, 1)
       audio.src = playUrl + '?k=' + encodeURIComponent(app.token)
       audio.load()
     }
@@ -1369,7 +1818,7 @@
           promise.catch(function () {
             if (!app.audioBlocked) {
               app.audioBlocked = true
-              toast('浏览器拦截了播放，请点「本机浏览器」重新开启')
+              toast('浏览器拦截了播放，请点「开启本机播放歌曲」重新开启')
             }
           })
         }
@@ -1377,12 +1826,8 @@
     } else if (!audio.paused) {
       audio.pause()
     }
-    if (Date.now() - app.audioSeekGuardAt > 1500 && isFinite(audio.duration) && audio.duration > 0) {
-      var target = Number(state.progress) || 0
-      if (Math.abs(audio.currentTime - target) > 2.5) {
-        try { audio.currentTime = Math.max(0, Math.min(audio.duration - 0.2, target)) } catch (e) {}
-      }
-    }
+    // 对齐到主机实时进度时钟（电脑端记录进度条）
+    alignPhoneMusicAudio()
   }
 
   function handlePlaybackAction(data) {
@@ -1484,9 +1929,17 @@
     if (!dom.btnRecord) return
     dom.btnRecord.textContent = app.recording ? '停止录音' : '开始录音'
     dom.btnRecord.classList.toggle('is-active', app.recording)
-    // 仅大屏浏览器发声时电脑不产生声音，无法录音
-    dom.btnRecord.disabled = app.playbackOwner === 'browser'
-    dom.btnRecord.title = app.playbackOwner === 'browser' ? '当前由大屏浏览器出声，电脑无法录音' : ''
+    // 始终允许点击，仅大屏发声时点击后提示切换发声渠道，避免按钮禁用无反馈
+    dom.btnRecord.disabled = false
+    dom.btnRecord.title = ''
+    if (dom.recordHint) {
+      if (app.recordSource === 'phone') {
+        dom.recordHint.textContent = '当前使用手机麦克风录音：手机本地录制人声并上传到电脑，电脑同步录制伴奏轨；未开唱时点击开始录音会在开唱后自动开始，请保持本页在前台。'
+      } else {
+        dom.recordHint.textContent = '当前使用电脑麦克风录音：电脑录制人声轨并同步录制伴奏轨；未开唱时点击开始录音会在开唱后自动开始，回放时可只听录音或叠加伴奏。'
+      }
+    }
+    renderPhoneAudioControl()
   }
 
   function loadRecordings(silent) {
@@ -1516,6 +1969,7 @@
 
   function renderRecordings() {
     if (!dom.recordings) return
+    if (recordingAudioId) stopRecordingPlayback()
     dom.recordCount.textContent = app.recordings.length + ' 首'
     dom.recordings.innerHTML = ''
     if (!app.recordings.length) {
@@ -1540,25 +1994,34 @@
 
       var playBtn = el('button', 'mini-btn mini-btn--text')
       playBtn.type = 'button'
-      playBtn.setAttribute('aria-label', '回放')
+      playBtn.setAttribute('aria-label', '回放录音')
+      playBtn.dataset.mode = 'voice'
       playBtn.textContent = '回放'
       playBtn.addEventListener('click', function () {
-        playRecording(item, playBtn)
+        playRecording(item, playBtn, false)
       })
       actions.appendChild(playBtn)
 
-      var exportBtn = el('button', 'mini-btn mini-btn--text')
-      exportBtn.type = 'button'
-      exportBtn.setAttribute('aria-label', '导出')
-      exportBtn.textContent = '导出'
-      exportBtn.addEventListener('click', function () {
-        exportBtn.disabled = true
-        api('/recordings/' + encodeURIComponent(item.id) + '/export', { method: 'POST' })
-          .then(function (data) { toast(data.message || '已导出到电脑下载目录') })
-          .catch(function (err) { toast(err.message) })
-          .finally(function () { exportBtn.disabled = false })
+      if (item.accompanimentUrl) {
+        var accompBtn = el('button', 'mini-btn mini-btn--text')
+        accompBtn.type = 'button'
+        accompBtn.setAttribute('aria-label', '录音加伴奏回放')
+        accompBtn.dataset.mode = 'accompaniment'
+        accompBtn.textContent = '加伴奏'
+        accompBtn.addEventListener('click', function () {
+          playRecording(item, accompBtn, true)
+        })
+        actions.appendChild(accompBtn)
+      }
+
+      var downloadBtn = el('button', 'mini-btn mini-btn--text')
+      downloadBtn.type = 'button'
+      downloadBtn.setAttribute('aria-label', '下载录音')
+      downloadBtn.textContent = '下载'
+      downloadBtn.addEventListener('click', function () {
+        downloadRecording(item)
       })
-      actions.appendChild(exportBtn)
+      actions.appendChild(downloadBtn)
 
       var delBtn = el('button', 'mini-btn')
       delBtn.type = 'button'
@@ -1577,51 +2040,227 @@
     })
   }
 
-  // 用内置浏览器播放录音：再次点击可停止；点另一条会先停掉当前播放
+  // 下载录音到手机（通过浏览器下载）
+  function downloadRecording(item) {
+    var url = '/ktv/recording/' + encodeURIComponent(item.id) + '?k=' + encodeURIComponent(app.token) + '&download=1'
+    var info = item.musicInfo || {}
+    var name = info.name || '录音'
+    if (info.singer) name += '-' + info.singer
+    var link = document.createElement('a')
+    link.href = url
+    link.download = name + '.webm'
+    link.rel = 'noopener'
+    link.style.display = 'none'
+    document.body.appendChild(link)
+    link.click()
+    setTimeout(function () {
+      if (link.parentNode) link.parentNode.removeChild(link)
+    }, 200)
+    toast('已开始下载：' + name + '.webm')
+  }
+
+  // 用内置浏览器播放录音：再次点击可停止；点另一条/另一种模式会先停掉当前播放，支持拖动进度
   var recordingAudio = null
+  var recordingAccompAudio = null
   var recordingAudioId = ''
+  var recordingMode = ''
   var recordingButton = null
-  function stopRecordingPlayback() {
-    recordingAudioId = ''
-    if (recordingAudio && !recordingAudio.paused) recordingAudio.pause()
-    if (recordingButton) recordingButton.textContent = '回放'
+  var recordingUseAccomp = false
+  var recordingPlayerNode = null
+  var recordingSlider = null
+  var recordingCurEl = null
+  var recordingDurEl = null
+  var recordingSliderDragging = false
+  function resetRecordingButtonText() {
+    if (recordingButton) {
+      recordingButton.textContent = recordingButton.dataset.mode === 'accompaniment' ? '加伴奏' : '回放'
+    }
     recordingButton = null
   }
-  function playRecording(item, button) {
-    var playingSame = recordingAudioId === item.id && recordingAudio && !recordingAudio.paused
+  function updateRecordingProgress() {
+    if (!recordingAudio) return
+    var cur = recordingAudio.currentTime || 0
+    var dur = recordingAudio.duration
+    if (!isFinite(dur) || dur <= 0) dur = 0
+    if (recordingDurEl) recordingDurEl.textContent = formatTime(dur)
+    if (recordingCurEl) recordingCurEl.textContent = formatTime(cur)
+    if (recordingSlider) {
+      if (dur > 0) recordingSlider.max = String(dur)
+      if (!recordingSliderDragging) recordingSlider.value = String(Math.min(cur, dur || cur))
+    }
+  }
+  function bindRecordingAudio(audio) {
+    audio.addEventListener('loadedmetadata', updateRecordingProgress)
+    audio.addEventListener('durationchange', updateRecordingProgress)
+    audio.addEventListener('timeupdate', updateRecordingProgress)
+    audio.addEventListener('ended', function () {
+      if (recordingAudioId) stopRecordingPlayback()
+    })
+    audio.addEventListener('error', function () {
+      if (recordingAudioId) stopRecordingPlayback()
+    })
+  }
+  function removeRecordingPlayer() {
+    if (recordingPlayerNode && recordingPlayerNode.parentNode) {
+      recordingPlayerNode.parentNode.removeChild(recordingPlayerNode)
+    }
+    recordingPlayerNode = null
+    recordingSlider = null
+    recordingCurEl = null
+    recordingDurEl = null
+    recordingSliderDragging = false
+  }
+  function createRecordingPlayer(row, item) {
+    removeRecordingPlayer()
+    var box = el('div', 'recording-player')
+    var cur = el('span', 'recording-player__time', '00:00')
+    var slider = document.createElement('input')
+    slider.type = 'range'
+    slider.className = 'range recording-player__range'
+    slider.min = '0'
+    slider.max = String(Number(item.duration) || 0)
+    slider.step = '0.1'
+    slider.value = '0'
+    slider.setAttribute('aria-label', '录音播放进度')
+    slider.addEventListener('input', function () {
+      var value = Number(slider.value) || 0
+      if (recordingAudio) {
+        try { recordingAudio.currentTime = value } catch (e) {}
+      }
+      if (recordingAccompAudio && recordingUseAccomp) {
+        try { recordingAccompAudio.currentTime = value } catch (e) {}
+      }
+      if (recordingCurEl) recordingCurEl.textContent = formatTime(value)
+    })
+    var startDrag = function () { recordingSliderDragging = true }
+    var endDrag = function () { recordingSliderDragging = false }
+    slider.addEventListener('pointerdown', startDrag)
+    slider.addEventListener('pointerup', endDrag)
+    slider.addEventListener('pointercancel', endDrag)
+    slider.addEventListener('touchstart', startDrag, { passive: true })
+    slider.addEventListener('touchend', endDrag)
+    slider.addEventListener('mousedown', startDrag)
+    slider.addEventListener('mouseup', endDrag)
+    var dur = el('span', 'recording-player__time', formatTime(Number(item.duration) || 0))
+    box.appendChild(cur)
+    box.appendChild(slider)
+    box.appendChild(dur)
+    if (row && row.parentNode) row.parentNode.insertBefore(box, row.nextSibling)
+    else dom.recordings.appendChild(box)
+    recordingPlayerNode = box
+    recordingSlider = slider
+    recordingCurEl = cur
+    recordingDurEl = dur
+  }
+  function stopRecordingPlayback() {
+    recordingAudioId = ''
+    recordingMode = ''
+    recordingUseAccomp = false
+    if (recordingAudio && !recordingAudio.paused) recordingAudio.pause()
+    if (recordingAccompAudio && !recordingAccompAudio.paused) recordingAccompAudio.pause()
+    removeRecordingPlayer()
+    resetRecordingButtonText()
+  }
+  function playRecording(item, button, withAccompaniment) {
+    var mode = withAccompaniment && item.accompanimentUrl ? 'accompaniment' : 'voice'
+    var playingSame = recordingAudioId === item.id && recordingMode === mode && recordingAudio && !recordingAudio.paused
+    var row = button && button.parentNode ? button.parentNode.parentNode : null
     stopRecordingPlayback()
     if (playingSame) return
     if (!recordingAudio) {
       recordingAudio = new Audio()
-      recordingAudio.onended = function () {
-        stopRecordingPlayback()
-      }
-      recordingAudio.onerror = function () {
-        stopRecordingPlayback()
-      }
+      bindRecordingAudio(recordingAudio)
+    }
+    if (!recordingAccompAudio) {
+      recordingAccompAudio = new Audio()
     }
     recordingAudioId = item.id
-    recordingButton = button
+    recordingMode = mode
+    recordingButton = button || null
     if (button) button.textContent = '停止'
-    var url = '/ktv/recording/' + encodeURIComponent(item.id) + '?k=' + encodeURIComponent(app.token)
-    recordingAudio.src = url
-    recordingAudio.play().then(function () {
-      toast('正在回放：' + ((item.musicInfo && item.musicInfo.name) || '录音'))
+    var tokenQuery = '?k=' + encodeURIComponent(app.token)
+    var useAccomp = mode === 'accompaniment' && !!item.accompanimentUrl
+    recordingUseAccomp = useAccomp
+    recordingAudio.src = '/ktv/recording/' + encodeURIComponent(item.id) + tokenQuery
+    if (useAccomp) {
+      recordingAccompAudio.src = item.accompanimentUrl + tokenQuery
+      recordingAccompAudio.currentTime = 0
+    } else {
+      recordingAccompAudio.pause()
+      recordingAccompAudio.removeAttribute('src')
+    }
+    createRecordingPlayer(row, item)
+    var playPromise = recordingAudio.play()
+    if (useAccomp) {
+      var accompPromise = recordingAccompAudio.play()
+      if (accompPromise && accompPromise.catch) accompPromise.catch(function () {})
+    }
+    playPromise.then(function () {
+      if (useAccomp) {
+        try {
+          if (Math.abs(recordingAccompAudio.currentTime - recordingAudio.currentTime) > 0.25) {
+            recordingAccompAudio.currentTime = recordingAudio.currentTime
+          }
+        } catch (e) {}
+      }
+      updateRecordingProgress()
+      toast('正在回放：' + ((item.musicInfo && item.musicInfo.name) || '录音') + (useAccomp ? '（含伴奏）' : ''))
     }).catch(function () {
       stopRecordingPlayback()
-      toast('回放失败，可先导出到电脑再播放')
+      toast('回放失败，请稍后重试')
     })
   }
 
   function toggleRecord() {
-    if (app.playbackOwner === 'browser') {
-      toast('当前由大屏浏览器出声，电脑无法录音；请切回电脑或同时发声')
+    var cap = app.capture
+    if (app.recording) {
+      // 手机本地录音先收尾并上传人声轨，再通知主机停止伴奏录制
+      if (cap.recording || cap.recordRecorder || cap.recordTimer) void stopPhoneLocalRecorder(false)
+      control('recording', { start: false })
       return
     }
-    var target = !app.recording
-    control('recording', target).then(function () {
-      // 不立即改 UI，等主机广播确认，避免误显示
-    })
+    var source = app.recordSource === 'phone' ? 'phone' : 'desktop'
+    if (source === 'phone') {
+      if (window.isSecureContext === false || !phoneMonitorSupported()) {
+        toast('当前环境无法使用手机麦克风录音，请通过 HTTPS 打开并允许麦克风权限')
+        return
+      }
+      if (!phoneRecorderSupported()) {
+        toast('当前浏览器不支持手机本地录音，请改用电脑麦克风')
+        return
+      }
+      if (!app.wsConnected || !app.ws || app.ws.readyState !== 1) {
+        toast('还没有连接上电脑，请稍候再试')
+        return
+      }
+      if (dom.btnRecord) dom.btnRecord.disabled = true
+      app.capture.pendingStart = true
+      // 在用户点击手势内先申请麦克风权限并恢复 AudioContext，避免收到主机广播后再申请被浏览器拦截
+      preparePhoneMicCapture().then(function () {
+        return control('recording', { start: true, source: 'phone', clientId: app.clientId })
+      }).then(function () {
+        // 主机拒绝启动（未点歌/仅大屏发声等）时释放刚申请的麦克风
+        setTimeout(function () {
+          if (app.recording || app.capture.recording || app.capture.monitorEnabled || app.capture.monitorStarting) return
+          destroyPhoneAudioSession()
+          releasePhoneWakeLock()
+          renderPhoneAudioControl()
+        }, 1200)
+      }).catch(function (err) {
+        app.capture.pendingStart = false
+        var message = '手机麦克风启动失败'
+        if (err && err.name === 'NotAllowedError') message = '麦克风权限被拒绝：请在浏览器设置中允许本页面使用麦克风'
+        else if (err && err.name === 'NotFoundError') message = '这台手机上没有找到可用的麦克风'
+        else if (err && err.message) message = '手机麦克风启动失败：' + err.message
+        toast(message)
+        setMonitorTip(message, true)
+      }).finally(function () {
+        renderRecordControl()
+      })
+      return
+    }
+    app.capture.pendingStart = true
+    control('recording', { start: true, source: 'desktop', clientId: app.clientId })
   }
 
   function renderNowPlaying() {
@@ -2020,44 +2659,53 @@
     })
   }
 
-  // ---------- 手机当话筒：getUserMedia + AudioWorklet 采集，WebSocket 二进制发送 ----------
+  // ---------- 手机音频采集：本地监听 + 手机麦克风录音（getUserMedia，本地 MediaRecorder） ----------
 
-  var PHONE_MIC_TARGET_RATE = 48000
-  // 低延迟：10ms 一帧，减少采集缓冲带来的延迟
-  var PHONE_MIC_FRAME_MS = 10
-  var PHONE_MIC_HEADER_SIZE = 12
-  // 发送队列积压过多时丢帧，避免旧音频排队导致延迟越拖越大
-  var PHONE_MIC_BACKPRESSURE = 24 * 1024
-  var PHONE_MONITOR_KEY = 'lx_ktv_phone_monitor'
   var PHONE_MONITOR_VOLUME_KEY = 'lx_ktv_phone_monitor_volume'
+  var RECORD_SOURCE_KEY = 'lx_ktv_record_source'
+  var PHONE_MUSIC_KEY = 'lx_ktv_phone_music'
 
-  function phoneMicSupported() {
-    return !!(window.isSecureContext && navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.AudioContext && window.AudioWorkletNode)
+  function phoneMonitorSupported() {
+    return !!(window.isSecureContext && navigator.mediaDevices && navigator.mediaDevices.getUserMedia && (window.AudioContext || window.webkitAudioContext))
   }
 
-  function setPhoneMicTip(text, isError) {
-    if (!dom.phoneMicTip) return
-    dom.phoneMicTip.textContent = text || ''
-    dom.phoneMicTip.classList.toggle('is-error', !!isError)
+  function phoneRecorderSupported() {
+    return phoneMonitorSupported() && typeof MediaRecorder !== 'undefined'
+  }
+
+  function phoneMusicSupported() {
+    return typeof Audio !== 'undefined'
+  }
+
+  function setMonitorTip(text, isError) {
+    if (!dom.phoneMonitorTip) return
+    dom.phoneMonitorTip.textContent = text || ''
+    dom.phoneMonitorTip.classList.toggle('is-error', !!isError)
   }
 
   function loadPhoneMonitorPrefs() {
     try {
-      app.phoneMic.monitorEnabled = localStorage.getItem(PHONE_MONITOR_KEY) === '1'
       var savedVolume = Number(localStorage.getItem(PHONE_MONITOR_VOLUME_KEY))
       if (isFinite(savedVolume) && savedVolume >= 0) {
-        app.phoneMic.monitorVolume = Math.min(1, Math.max(0, savedVolume / 100))
+        app.capture.monitorVolume = Math.min(1, Math.max(0, savedVolume / 100))
       }
+      app.recordSource = localStorage.getItem(RECORD_SOURCE_KEY) === 'phone' ? 'phone' : 'desktop'
     } catch (e) {}
-    var percent = Math.round(app.phoneMic.monitorVolume * 100)
+    var percent = Math.round(app.capture.monitorVolume * 100)
     if (dom.phoneMonitorVolume) dom.phoneMonitorVolume.value = String(percent)
     if (dom.phoneMonitorVolumeVal) dom.phoneMonitorVolumeVal.textContent = String(percent)
   }
 
+  function loadPhoneMusicPref() {
+    try {
+      app.phoneMusicEnabled = localStorage.getItem(PHONE_MUSIC_KEY) === '1'
+    } catch (e) {}
+  }
+
   function applyPhoneMonitorGain() {
-    var mic = app.phoneMic
+    var mic = app.capture
     if (!mic.monitorGain || !mic.ctx) return
-    var target = mic.active && mic.monitorEnabled ? Math.min(1, Math.max(0, mic.monitorVolume)) : 0
+    var target = mic.monitorEnabled ? Math.min(1, Math.max(0, mic.monitorVolume)) : 0
     var now = mic.ctx.currentTime || 0
     try {
       mic.monitorGain.gain.cancelScheduledValues(now)
@@ -2069,145 +2717,120 @@
   }
 
   function togglePhoneMonitor() {
-    var mic = app.phoneMic
-    if (!phoneMicSupported()) {
-      renderPhoneMicControl()
+    var mic = app.capture
+    if (mic.monitorEnabled || mic.monitorStarting) {
+      stopPhoneMonitor()
+      setMonitorTip('已关闭本地监听', false)
       return
     }
-    mic.monitorEnabled = !mic.monitorEnabled
-    try { localStorage.setItem(PHONE_MONITOR_KEY, mic.monitorEnabled ? '1' : '0') } catch (e) {}
-    applyPhoneMonitorGain()
-    renderPhoneMicControl()
+    void startPhoneMonitor()
+  }
+
+  function syncMonitorVolumeUi(persist) {
+    var percent = Math.round(Math.min(1, Math.max(0, Number(app.capture.monitorVolume) || 0)) * 100)
+    if (dom.phoneMonitorVolume) dom.phoneMonitorVolume.value = String(percent)
+    if (dom.phoneMonitorVolumeVal) dom.phoneMonitorVolumeVal.textContent = String(percent)
+    if (persist) {
+      try { localStorage.setItem(PHONE_MONITOR_VOLUME_KEY, String(percent)) } catch (e) {}
+    }
   }
 
   function handlePhoneMonitorVolume(value) {
     var percent = Math.max(0, Math.min(100, Math.round(Number(value) || 0)))
-    app.phoneMic.monitorVolume = percent / 100
-    try { localStorage.setItem(PHONE_MONITOR_VOLUME_KEY, String(percent)) } catch (e) {}
-    if (dom.phoneMonitorVolumeVal) dom.phoneMonitorVolumeVal.textContent = String(percent)
+    app.capture.monitorVolume = percent / 100
+    syncMonitorVolumeUi(true)
     applyPhoneMonitorGain()
+    renderPhoneAudioControl()
   }
 
-  function renderPhoneMicControl() {
-    if (!dom.btnPhoneMic) return
-    var mic = app.phoneMic
-    var supported = phoneMicSupported()
+  function togglePhoneMusic() {
+    if (!phoneMusicSupported()) return
+    app.phoneMusicEnabled = !app.phoneMusicEnabled
+    try { localStorage.setItem(PHONE_MUSIC_KEY, app.phoneMusicEnabled ? '1' : '0') } catch (e) {}
+    renderPhoneAudioControl()
+    syncAudio()
+  }
+
+  function renderPhoneAudioControl() {
+    var mic = app.capture
+    var monitorSupported = phoneMonitorSupported()
     var insecure = window.isSecureContext === false
-    var active = !!mic.active
-    var starting = !!mic.starting
-    if (dom.phoneMicState) dom.phoneMicState.textContent = active ? '正在使用' : (starting ? '启动中…' : '未开启')
-    dom.btnPhoneMic.disabled = starting || (!active && (!supported || !app.wsConnected))
-    dom.btnPhoneMic.classList.toggle('is-active', active)
-    dom.btnPhoneMic.textContent = active ? '关闭手机话筒' : (starting ? '正在启动…' : '开启手机话筒')
-    if (dom.btnPhoneMonitor) {
-      dom.btnPhoneMonitor.disabled = !supported || insecure
-      dom.btnPhoneMonitor.classList.toggle('is-active', !!mic.monitorEnabled)
-      dom.btnPhoneMonitor.textContent = mic.monitorEnabled ? '关闭手机本地监听' : '开启手机本地监听'
+    var monitorActive = !!mic.monitorEnabled
+    var monitorStarting = !!mic.monitorStarting
+    if (dom.phoneMonitorState) {
+      dom.phoneMonitorState.textContent = monitorStarting ? '监听启动中…' : (monitorActive ? '本地监听中' : '未开启')
     }
-    if (dom.phoneMicLevelFill) dom.phoneMicLevelFill.style.width = (active ? Math.round(Math.min(1, mic.levelShown) * 100) : 0) + '%'
-    if (!active && !starting) {
+    if (dom.btnPhoneMonitor) {
+      dom.btnPhoneMonitor.disabled = monitorStarting || (!monitorActive && (!monitorSupported || insecure))
+      dom.btnPhoneMonitor.classList.toggle('is-active', monitorActive)
+      dom.btnPhoneMonitor.textContent = monitorStarting ? '正在启动监听…' : (monitorActive ? '关闭手机本地监听' : '开启手机本地监听')
+    }
+    if (dom.btnPhoneMusic) {
+      dom.btnPhoneMusic.disabled = !phoneMusicSupported()
+      dom.btnPhoneMusic.classList.toggle('is-active', !!app.phoneMusicEnabled)
+      dom.btnPhoneMusic.textContent = app.phoneMusicEnabled ? '关闭本机播放歌曲' : '开启本机播放歌曲'
+    }
+    if (dom.phoneMusicTip) {
+      dom.phoneMusicTip.textContent = app.phoneMusicEnabled
+        ? '本机正在跟随演唱歌曲播放，只影响这台手机；可随时关闭。'
+        : '开启后仅这台手机同步播放当前歌曲，其他手机不受影响；与本地监听互不影响。'
+    }
+    if (dom.recordSourceBtns) {
+      var source = app.recordSource === 'phone' ? 'phone' : 'desktop'
+      for (var i = 0; i < dom.recordSourceBtns.length; i++) {
+        var btn = dom.recordSourceBtns[i]
+        btn.classList.toggle('is-active', btn.getAttribute('data-record-source') === source)
+        btn.disabled = !!app.recording
+      }
+    }
+    if (!monitorActive && !monitorStarting) {
       if (insecure) {
-        setPhoneMicTip('当前不是 HTTPS 安全连接，无法使用手机话筒。请扫描电脑端「手机当话筒 · 安装证书」二维码安装并信任证书，再打开 HTTPS 点歌地址。', true)
-      } else if (!supported) {
-        setPhoneMicTip('当前浏览器不支持手机话筒（需要 HTTPS、麦克风权限与 AudioWorklet）', true)
-      } else if (!app.wsConnected) {
-        setPhoneMicTip(app.token ? '正在连接电脑，稍候即可开启…' : '进入房间后即可开启', false)
+        setMonitorTip('当前不是 HTTPS 安全连接，无法使用本地监听与手机麦克风录音。请先安装并信任电脑端提供的 HTTPS 证书。', true)
+      } else if (!monitorSupported) {
+        setMonitorTip('当前浏览器不支持麦克风采集（需要 HTTPS 与麦克风权限）', true)
+      } else if (!app.wsConnected && app.recordSource === 'phone') {
+        setMonitorTip('本地监听可独立使用；录音需先连接电脑', false)
       } else {
-        setPhoneMicTip('开启后手机声音会实时传到电脑，参与混响、录音和评分', false)
+        setMonitorTip('本地监听仅在本机实时播放手机麦克风声音，建议佩戴耳机', false)
       }
     }
   }
 
-  function sendPhoneMicControl(type) {
-    if (!app.ws || app.ws.readyState !== 1) return
+  function setRecordSource(source) {
+    if (app.recording || app.capture.recording) return
+    app.recordSource = source === 'phone' ? 'phone' : 'desktop'
+    try { localStorage.setItem(RECORD_SOURCE_KEY, app.recordSource) } catch (e) {}
+    renderRecordControl()
+  }
+
+  function stopStreamTracks(stream) {
+    if (!stream) return
     try {
-      app.ws.send(JSON.stringify({
-        type: type,
-        data: {
-          clientId: app.clientId,
-          sampleRate: app.phoneMic.sampleRate || PHONE_MIC_TARGET_RATE,
-        },
-      }))
+      var tracks = stream.getTracks()
+      for (var i = 0; i < tracks.length; i++) tracks[i].stop()
     } catch (e) {}
   }
 
-  function updatePhoneMicLevel(rms) {
-    var mic = app.phoneMic
-    if (!isFinite(rms) || rms < 0) return
-    mic.rms = rms
-    var level = Math.min(1, rms * 6)
-    mic.levelShown = level > mic.levelShown ? level : Math.max(level, mic.levelShown * 0.85)
-    var now = Date.now()
-    if (now - mic.lastLevelPaint < 60) return
-    mic.lastLevelPaint = now
-    if (dom.phoneMicLevelFill) dom.phoneMicLevelFill.style.width = Math.round(Math.min(1, mic.levelShown) * 100) + '%'
+  function isCaptureBusy() {
+    var mic = app.capture
+    return !!(mic.monitorEnabled || mic.monitorStarting || mic.recording || mic.recordRecorder || mic.recordTimer || mic.recordStopping)
   }
 
-  function sendPhoneMicFrame(buffer, rms) {
-    var mic = app.phoneMic
-    if (!mic.active) return
-    var ws = app.ws
-    if (!ws || ws.readyState !== 1) return
-    if (ws.bufferedAmount > PHONE_MIC_BACKPRESSURE) {
-      mic.dropped += 1
-      return
-    }
-    var pcm = new Uint8Array(buffer)
-    var frame = new ArrayBuffer(PHONE_MIC_HEADER_SIZE + pcm.byteLength)
-    var bytes = new Uint8Array(frame)
-    // 帧头：magic('KTVM') + version(1) + type(1=audio) + seq(uint16 LE) + sampleRate(uint32 LE)
-    bytes[0] = 0x4b
-    bytes[1] = 0x54
-    bytes[2] = 0x56
-    bytes[3] = 0x4d
-    bytes[4] = 1
-    bytes[5] = 1
-    var seq = mic.seq = (mic.seq + 1) & 0xffff
-    bytes[6] = seq & 0xff
-    bytes[7] = (seq >> 8) & 0xff
-    var rate = mic.sampleRate
-    bytes[8] = rate & 0xff
-    bytes[9] = (rate >> 8) & 0xff
-    bytes[10] = (rate >> 16) & 0xff
-    bytes[11] = (rate >> 24) & 0xff
-    bytes.set(pcm, PHONE_MIC_HEADER_SIZE)
-    try {
-      ws.send(frame)
-      mic.frames += 1
-    } catch (e) {
-      return
-    }
-    updatePhoneMicLevel(rms)
-  }
-
-  function stopPhoneMic(silent) {
-    var mic = app.phoneMic
-    var wasRunning = mic.active || mic.starting
-    mic.active = false
-    mic.starting = false
-    if (wasRunning && !silent) sendPhoneMicControl('micStop')
-    if (mic.wakeLock) {
-      try { mic.wakeLock.release().catch(function () {}) } catch (e) {}
-      mic.wakeLock = null
-    }
-    if (mic.node) {
-      mic.node.port.onmessage = null
-      try { mic.node.disconnect() } catch (e) {}
-      mic.node = null
+  function destroyPhoneAudioSession() {
+    var mic = app.capture
+    if (mic.monitorGain) {
+      try {
+        if (mic.source && mic.source.disconnect) mic.source.disconnect(mic.monitorGain)
+      } catch (e) {}
+      try { mic.monitorGain.disconnect() } catch (e) {}
+      mic.monitorGain = null
     }
     if (mic.source) {
       try { mic.source.disconnect() } catch (e) {}
       mic.source = null
     }
-    if (mic.monitorGain) {
-      try { mic.monitorGain.disconnect() } catch (e) {}
-      mic.monitorGain = null
-    }
     if (mic.stream) {
-      try {
-        var tracks = mic.stream.getTracks()
-        for (var i = 0; i < tracks.length; i++) tracks[i].stop()
-      } catch (e) {}
+      stopStreamTracks(mic.stream)
       mic.stream = null
     }
     if (mic.ctx) {
@@ -2215,127 +2838,365 @@
       mic.ctx = null
       try { ctx.close().catch(function () {}) } catch (e) {}
     }
-    mic.sampleRate = 0
-    mic.seq = 0
-    mic.frames = 0
-    mic.dropped = 0
-    mic.rms = 0
-    mic.levelShown = 0
-    mic.lastLevelPaint = 0
-    renderPhoneMicControl()
+    mic.sessionPromise = null
   }
 
-  function togglePhoneMic() {
-    if (app.phoneMic.active || app.phoneMic.starting) {
-      stopPhoneMic(false)
-      setPhoneMicTip('已关闭手机话筒', false)
-      return
-    }
-    startPhoneMic()
+  function ensurePhoneWakeLock() {
+    var mic = app.capture
+    if (mic.wakeLock || !navigator.wakeLock || !navigator.wakeLock.request) return
+    navigator.wakeLock.request('screen').then(function (sentinel) {
+      if (app.capture.monitorEnabled || app.capture.recording || app.capture.recordRecorder) app.capture.wakeLock = sentinel
+      else sentinel.release().catch(function () {})
+    }).catch(function () {})
   }
 
-  async function startPhoneMic() {
-    var mic = app.phoneMic
-    if (mic.active || mic.starting) return
-    if (!phoneMicSupported()) {
-      renderPhoneMicControl()
-      return
+  function releasePhoneWakeLock() {
+    var mic = app.capture
+    if (mic.monitorEnabled || mic.monitorStarting || mic.recording || mic.recordRecorder || mic.recordTimer || mic.recordStopping) return
+    if (!mic.wakeLock) return
+    try { mic.wakeLock.release().catch(function () {}) } catch (e) {}
+    mic.wakeLock = null
+  }
+
+  // 本地监听与手机麦克风录音共用同一路麦克风采集与 AudioContext；都不需要时统一释放
+  function ensurePhoneAudioSession() {
+    var mic = app.capture
+    if (mic.ctx && mic.stream && mic.source) {
+      if (mic.ctx.state === 'suspended') {
+        try { mic.ctx.resume().catch(function () {}) } catch (e) {}
+      }
+      return Promise.resolve(mic)
     }
-    if (!app.wsConnected || !app.ws || app.ws.readyState !== 1) {
-      setPhoneMicTip('还没有连接上电脑，请稍候再试', true)
-      return
+    if (mic.sessionPromise) return mic.sessionPromise
+    var AudioCtx = window.AudioContext || window.webkitAudioContext
+    if (!AudioCtx || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      return Promise.reject(new Error('当前浏览器不支持麦克风采集'))
     }
-    mic.starting = true
-    setPhoneMicTip('正在请求麦克风权限…', false)
-    renderPhoneMicControl()
-    var stream = null
     var ctx = null
     try {
       // 在用户点击的同步调用栈里先创建并恢复 AudioContext，兼容 iOS Safari 的自动播放/手势限制
+      ctx = new AudioCtx({ latencyHint: 'interactive' })
+    } catch (e) {
       try {
-        ctx = new window.AudioContext({ sampleRate: PHONE_MIC_TARGET_RATE, latencyHint: 'interactive' })
-      } catch (e) {
-        ctx = new window.AudioContext()
+        ctx = new AudioCtx()
+      } catch (e2) {
+        return Promise.reject(e2)
+      }
+    }
+    mic.ctx = ctx
+    if (ctx.state === 'suspended') {
+      try { ctx.resume().catch(function () {}) } catch (e) {}
+    }
+    var promise = navigator.mediaDevices.getUserMedia({
+      audio: {
+        channelCount: 1,
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+      },
+      video: false,
+    }).then(function (stream) {
+      if (mic.ctx !== ctx) {
+        stopStreamTracks(stream)
+        throw new Error('cancelled')
       }
       if (ctx.state === 'suspended') {
-        ctx.resume().catch(function () {})
+        return ctx.resume().catch(function () {}).then(function () { return stream })
       }
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          channelCount: 1,
-          echoCancellation: false,
-          noiseSuppression: false,
-          autoGainControl: false,
-        },
-        video: false,
-      })
-      if (!mic.starting) throw new Error('cancelled')
-      if (ctx.state === 'suspended') await ctx.resume()
-      await ctx.audioWorklet.addModule('/ktv/mic-capture-worklet.js')
-      // 等待权限/模块加载期间可能已被取消或断开连接
-      if (!mic.starting) throw new Error('cancelled')
-      var rate = ctx.sampleRate
-      var frameSize = Math.max(128, Math.round(rate * PHONE_MIC_FRAME_MS / 1000))
-      var source = ctx.createMediaStreamSource(stream)
-      var node = new window.AudioWorkletNode(ctx, 'ktv-mic-capture', {
-        numberOfInputs: 1,
-        numberOfOutputs: 1,
-        outputChannelCount: [1],
-        channelCount: 1,
-        channelCountMode: 'explicit',
-        processorOptions: { frameSize: frameSize },
-      })
-      mic.ctx = ctx
+      return stream
+    }).then(function (stream) {
+      if (mic.ctx !== ctx) {
+        stopStreamTracks(stream)
+        throw new Error('cancelled')
+      }
       mic.stream = stream
-      mic.source = source
-      mic.node = node
-      mic.sampleRate = rate
-      node.port.onmessage = function (event) {
-        var data = event.data
-        if (!data || data.type !== 'frame' || !data.buffer) return
-        if (!app.phoneMic.active) return
-        sendPhoneMicFrame(data.buffer, data.rms)
-      }
-      source.connect(node)
-      // 输出静音到 destination，保证音频图持续拉取采集节点
-      node.connect(ctx.destination)
-      // 手机本地监听支路：麦克风 -> 监听增益 -> destination，本机直通零网络延迟
-      var monitorGain = ctx.createGain()
-      monitorGain.gain.value = mic.monitorEnabled ? Math.min(1, Math.max(0, mic.monitorVolume)) : 0
-      source.connect(monitorGain)
-      monitorGain.connect(ctx.destination)
-      mic.monitorGain = monitorGain
-      mic.active = true
-      mic.starting = false
-      sendPhoneMicControl('micStart')
-      if (navigator.wakeLock && navigator.wakeLock.request) {
-        navigator.wakeLock.request('screen').then(function (sentinel) {
-          if (app.phoneMic.active) app.phoneMic.wakeLock = sentinel
-          else sentinel.release().catch(function () {})
-        }).catch(function () {})
-      }
-      setPhoneMicTip('已开启：声音正在实时发送到电脑', false)
-      renderPhoneMicControl()
-    } catch (err) {
-      var startingNow = mic.starting
-      if (stream && mic.stream !== stream) {
-        try {
-          var tracks = stream.getTracks()
-          for (var i = 0; i < tracks.length; i++) tracks[i].stop()
-        } catch (e) {}
-      }
-      if (ctx && mic.ctx !== ctx) {
+      mic.source = ctx.createMediaStreamSource(stream)
+      if (mic.sessionPromise === promise) mic.sessionPromise = null
+      return mic
+    }).catch(function (err) {
+      if (mic.sessionPromise === promise) mic.sessionPromise = null
+      if (mic.ctx === ctx && !mic.stream && !mic.source) {
+        mic.ctx = null
         try { ctx.close().catch(function () {}) } catch (e) {}
       }
-      if (mic.stream || mic.ctx || mic.node || mic.source || mic.monitorGain) stopPhoneMic(true)
-      else mic.starting = false
-      if (startingNow) {
-        var message = '开启手机话筒失败'
-        if (err && err.name === 'NotAllowedError') message = '麦克风权限被拒绝：请在浏览器设置中允许本页面使用麦克风，并确认已安装信任本地证书'
-        else if (err && err.name === 'NotFoundError') message = '这台手机上没有找到可用的麦克风'
-        else if (err && err.message && err.message !== 'cancelled') message = '开启手机话筒失败：' + err.message
-        renderPhoneMicControl()
-        setPhoneMicTip(message, true)
+      throw err
+    })
+    mic.sessionPromise = promise
+    return promise
+  }
+
+  // 在用户点击手势内先申请麦克风权限并恢复 AudioContext，避免收到主机广播后再申请被浏览器拦截
+  async function preparePhoneMicCapture() {
+    var session = await ensurePhoneAudioSession()
+    if (session.ctx && session.ctx.state === 'suspended') {
+      try { await session.ctx.resume() } catch (e) {}
+    }
+    return session
+  }
+
+  // 停止手机本地监听（若手机录音仍在进行则保留采集会话）
+  function stopPhoneMonitor() {
+    var mic = app.capture
+    mic.monitorSeq = (mic.monitorSeq || 0) + 1
+    mic.monitorEnabled = false
+    mic.monitorStarting = false
+    if (mic.monitorGain) {
+      try {
+        if (mic.source && mic.source.disconnect) mic.source.disconnect(mic.monitorGain)
+      } catch (e) {}
+      try { mic.monitorGain.disconnect() } catch (e) {}
+      mic.monitorGain = null
+    }
+    if (!isCaptureBusy()) destroyPhoneAudioSession()
+    releasePhoneWakeLock()
+    renderPhoneAudioControl()
+  }
+
+  // 主机通知开始/结束录音时的手机端处理
+  function handleRecordingBroadcast(recording, info, wasRecording) {
+    var cap = app.capture
+    if (recording) {
+      cap.pendingStart = false
+      if (info && info.source === 'phone' && info.clientId === app.clientId) {
+        if (!cap.recording || !cap.recordInfo || cap.recordInfo.id !== info.id) {
+          void startPhoneLocalRecording(info)
+        }
+      } else if (cap.recording || cap.recordRecorder || cap.recordTimer) {
+        // 其他来源接管录音：本机停止并丢弃旧的本地录音
+        void stopPhoneLocalRecorder(true)
+      }
+      return
+    }
+    cap.pendingStart = false
+    // 录音结束（主机/其他设备停止或歌曲结束）：若本机仍在本地录制则收尾并上传人声轨
+    if (cap.recording || cap.recordRecorder || cap.recordTimer) {
+      void stopPhoneLocalRecorder(false)
+    } else if (!app.recording && !cap.monitorEnabled && !cap.monitorStarting) {
+      // 待录状态取消后释放预申请的麦克风
+      destroyPhoneAudioSession()
+      releasePhoneWakeLock()
+      renderPhoneAudioControl()
+    }
+    void wasRecording
+  }
+
+  async function startPhoneLocalRecording(info) {
+    var cap = app.capture
+    var seq = cap.recordSeq = (cap.recordSeq || 0) + 1
+    cap.recordInfo = info
+    cap.recordStartedAt = 0
+    cap.recording = true
+    try {
+      var session = await ensurePhoneAudioSession()
+      if (seq !== cap.recordSeq || !cap.recording || !cap.recordInfo || cap.recordInfo.id !== info.id) return
+      if (typeof MediaRecorder === 'undefined') throw new Error('当前浏览器不支持录音')
+      var mime = ''
+      try {
+        if (MediaRecorder.isTypeSupported('audio/webm;codecs=opus')) mime = 'audio/webm;codecs=opus'
+        else if (MediaRecorder.isTypeSupported('audio/webm')) mime = 'audio/webm'
+      } catch (e) {}
+      cap.recordChunks = []
+      cap.recordMime = mime || 'audio/webm'
+      var recorder
+      try {
+        recorder = mime
+          ? new MediaRecorder(session.stream, { mimeType: mime, audioBitsPerSecond: 128000 })
+          : new MediaRecorder(session.stream)
+      } catch (e) {
+        recorder = new MediaRecorder(session.stream)
+      }
+      recorder.ondataavailable = function (event) {
+        if (event.data && event.data.size) cap.recordChunks.push(event.data)
+      }
+      cap.recordRecorder = recorder
+      ensurePhoneWakeLock()
+      schedulePhoneRecorderStart(info)
+      renderPhoneAudioControl()
+    } catch (err) {
+      if (seq !== cap.recordSeq) return
+      cap.recording = false
+      cap.recordInfo = null
+      cap.recordRecorder = null
+      cap.recordChunks = []
+      var message = '手机麦克风录音启动失败'
+      if (err && err.name === 'NotAllowedError') message = '麦克风权限被拒绝：请在浏览器设置中允许本页面使用麦克风'
+      else if (err && err.name === 'NotFoundError') message = '这台手机上没有找到可用的麦克风'
+      else if (err && err.message) message = '手机麦克风录音启动失败：' + err.message
+      toast(message)
+      setMonitorTip(message, true)
+      control('recording', { start: false })
+    }
+  }
+
+  function schedulePhoneRecorderStart(info) {
+    var cap = app.capture
+    if (cap.recordTimer) {
+      clearTimeout(cap.recordTimer)
+      cap.recordTimer = null
+    }
+    var offset = typeof app.clockOffset === 'number' && isFinite(app.clockOffset) ? app.clockOffset : 0
+    var delay = (Number(info.startAt) || 0) + offset - Date.now()
+    // 略提前启动采集，抵消 MediaRecorder 启动延迟，让两轨更对齐
+    var wait = Math.max(0, delay - 40)
+    cap.recordTimer = setTimeout(function () {
+      cap.recordTimer = null
+      var recorder = cap.recordRecorder
+      if (!cap.recording || !recorder || !cap.recordInfo || cap.recordInfo.id !== info.id) return
+      try {
+        if (recorder.state === 'inactive') {
+          recorder.start(1000)
+          cap.recordStartedAt = Date.now()
+        }
+      } catch (e) {
+        toast('手机麦克风录音启动失败')
+        void stopPhoneLocalRecorder(false)
+      }
+    }, wait)
+  }
+
+  function uploadPhoneRecordingVoice(id, blob, duration) {
+    var headers = { 'Content-Type': 'audio/webm' }
+    if (app.token) headers.Authorization = 'Bearer ' + app.token
+    var url = '/ktv/api/recordings/' + encodeURIComponent(id) + '/voice'
+    if (duration > 0) url += '?duration=' + encodeURIComponent(String(duration))
+    return fetch(url, {
+      method: 'POST',
+      headers: headers,
+      body: blob,
+      cache: 'no-store',
+    }).then(function (res) {
+      return res.json().catch(function () { return {} }).then(function (data) {
+        if (!res.ok || (data && data.ok === false)) {
+          throw new Error((data && data.message) || '录音上传失败')
+        }
+        toast('录音已保存，可在下方回放')
+        if (app.recordingsLoaded) loadRecordings(true)
+      })
+    }).catch(function (err) {
+      if (err && err.name === 'TypeError') throw new Error('录音上传失败，请检查网络连接')
+      throw err
+    })
+  }
+
+  // 停止手机本地录音；discard=true 时丢弃不上传
+  function stopPhoneLocalRecorder(discard) {
+    var cap = app.capture
+    var recorder = cap.recordRecorder
+    var info = cap.recordInfo
+    var duration = cap.recordStartedAt ? Math.max(0, (Date.now() - cap.recordStartedAt) / 1000) : 0
+    cap.recordSeq = (cap.recordSeq || 0) + 1
+    if (cap.recordTimer) {
+      clearTimeout(cap.recordTimer)
+      cap.recordTimer = null
+    }
+    cap.recording = false
+    cap.recordRecorder = null
+    cap.recordInfo = null
+    cap.recordStartedAt = 0
+    if (!recorder) {
+      if (!isCaptureBusy()) destroyPhoneAudioSession()
+      releasePhoneWakeLock()
+      renderPhoneAudioControl()
+      return Promise.resolve()
+    }
+    cap.recordStopping = true
+    return new Promise(function (resolve) {
+      var done = false
+      var finish = function () {
+        if (done) return
+        done = true
+        cap.recordStopping = false
+        var chunks = cap.recordChunks
+        cap.recordChunks = []
+        var mime = cap.recordMime || 'audio/webm'
+        if (!isCaptureBusy()) destroyPhoneAudioSession()
+        releasePhoneWakeLock()
+        renderPhoneAudioControl()
+        if (discard || !info || !chunks.length) {
+          resolve()
+          return
+        }
+        var blob = new Blob(chunks, { type: mime })
+        uploadPhoneRecordingVoice(info.id, blob, duration).catch(function (err) {
+          toast((err && err.message) || '录音上传失败')
+        }).then(resolve)
+      }
+      if (recorder.state === 'inactive') {
+        finish()
+        return
+      }
+      recorder.addEventListener('stop', finish, { once: true })
+      // 兜底：个别浏览器停止事件异常时避免界面卡住
+      setTimeout(finish, 4000)
+      try {
+        recorder.stop()
+      } catch (e) {
+        finish()
+      }
+    })
+  }
+
+  function stopPhoneCaptureAll(discardRecording, notifyHost) {
+    var cap = app.capture
+    var hadLocal = cap.recording || cap.recordRecorder || cap.recordTimer
+    var shouldNotify = notifyHost && (hadLocal || cap.pendingStart)
+    if (hadLocal) void stopPhoneLocalRecorder(!!discardRecording)
+    stopPhoneMonitor()
+    if (shouldNotify) {
+      cap.pendingStart = false
+      control('recording', { start: false })
+    }
+    releasePhoneWakeLock()
+    renderPhoneAudioControl()
+  }
+
+  async function startPhoneMonitor() {
+    var mic = app.capture
+    if (mic.monitorStarting || mic.monitorGain) return
+    if (!phoneMonitorSupported()) {
+      renderPhoneAudioControl()
+      return
+    }
+    var seq = mic.monitorSeq = (mic.monitorSeq || 0) + 1
+    mic.monitorStarting = true
+    mic.monitorEnabled = true
+    renderPhoneAudioControl()
+    try {
+      var session = await ensurePhoneAudioSession()
+      if (seq !== mic.monitorSeq || !mic.monitorStarting) throw new Error('cancelled')
+      var ctx = session.ctx
+      var source = session.source
+      if (!ctx || !source) throw new Error('audio context lost')
+      var gain = ctx.createGain()
+      gain.gain.value = 0
+      source.connect(gain)
+      gain.connect(ctx.destination)
+      mic.monitorGain = gain
+      mic.monitorStarting = false
+      applyPhoneMonitorGain()
+      ensurePhoneWakeLock()
+      setMonitorTip('已开启本地监听：仅在本机实时播放麦克风声音，不会发送到电脑', false)
+      renderPhoneAudioControl()
+    } catch (err) {
+      if (seq !== mic.monitorSeq) return
+      mic.monitorStarting = false
+      mic.monitorEnabled = false
+      if (mic.monitorGain) {
+        try {
+          if (mic.source && mic.source.disconnect) mic.source.disconnect(mic.monitorGain)
+        } catch (e) {}
+        try { mic.monitorGain.disconnect() } catch (e) {}
+        mic.monitorGain = null
+      }
+      if (!isCaptureBusy()) destroyPhoneAudioSession()
+      releasePhoneWakeLock()
+      renderPhoneAudioControl()
+      if (err && err.message !== 'cancelled') {
+        var message = '开启本地监听失败'
+        if (err.name === 'NotAllowedError') message = '麦克风权限被拒绝：请在浏览器设置中允许本页面使用麦克风'
+        else if (err.name === 'NotFoundError') message = '这台手机上没有找到可用的麦克风'
+        else if (err.message) message = '开启本地监听失败：' + err.message
+        setMonitorTip(message, true)
       }
     }
   }
@@ -2344,12 +3205,12 @@
     app.tab = tab
     var tabs = [
       { key: 'search', tab: dom.tabSearch, panel: dom.panelSearch },
+      { key: 'lyrics', tab: dom.tabLyrics, panel: dom.panelLyrics },
       { key: 'hot', tab: dom.tabHot, panel: dom.panelHot },
       { key: 'queue', tab: dom.tabQueue, panel: dom.panelQueue },
       { key: 'history', tab: dom.tabHistory, panel: dom.panelHistory },
       { key: 'favorite', tab: dom.tabFav, panel: dom.panelFavorite },
       { key: 'record', tab: dom.tabRecord, panel: dom.panelRecord },
-      { key: 'mic', tab: dom.tabMic, panel: dom.panelMic },
     ]
     tabs.forEach(function (entry) {
       var active = entry.key === tab
@@ -2361,7 +3222,14 @@
       renderRecordControl()
       loadRecordings()
     }
-    if (tab === 'mic') renderPhoneMicControl()
+    if (tab === 'lyrics') {
+      syncLyricsForCurrent()
+      requestAnimationFrame(function () {
+        if (app.tab !== 'lyrics') return
+        updateLyricHighlight(true)
+        if (app.lyricsView.activeLine >= 0) scrollLyricToLine(app.lyricsView.activeLine, false)
+      })
+    }
   }
 
   function runSearch(keyword) {
@@ -2428,6 +3296,7 @@
     dom.sheetMask.hidden = false
     document.body.classList.add('sheet-open')
     renderNowPlaying()
+    renderPhoneAudioControl()
     requestAnimationFrame(function () {
       dom.sheet.classList.add('is-open')
       dom.sheetMask.classList.add('is-open')
@@ -2459,6 +3328,7 @@
       join()
     })
     dom.leaveBtn.addEventListener('click', function () {
+      stopPhoneCaptureAll(true, true)
       localStorage.removeItem(TOKEN_KEY)
       app.token = ''
       app.autoJoin = false
@@ -2473,19 +3343,33 @@
     })
 
     dom.tabSearch.addEventListener('click', function () { setTab('search') })
+    dom.tabLyrics.addEventListener('click', function () { setTab('lyrics') })
     dom.tabHot.addEventListener('click', function () { setTab('hot') })
     dom.tabQueue.addEventListener('click', function () { setTab('queue') })
     dom.tabHistory.addEventListener('click', function () { setTab('history') })
     dom.tabFav.addEventListener('click', function () { setTab('favorite') })
     dom.tabRecord.addEventListener('click', function () { setTab('record') })
     dom.btnRecord.addEventListener('click', toggleRecord)
-    dom.tabMic.addEventListener('click', function () { setTab('mic') })
-    dom.btnPhoneMic.addEventListener('click', togglePhoneMic)
+    if (dom.recordSourceSeg) {
+      dom.recordSourceSeg.addEventListener('click', function (event) {
+        var target = event.target
+        while (target && target !== dom.recordSourceSeg && !target.getAttribute('data-record-source')) target = target.parentNode
+        if (!target || target === dom.recordSourceSeg) return
+        setRecordSource(target.getAttribute('data-record-source'))
+      })
+    }
     if (dom.btnPhoneMonitor) dom.btnPhoneMonitor.addEventListener('click', togglePhoneMonitor)
     if (dom.phoneMonitorVolume) {
       dom.phoneMonitorVolume.addEventListener('input', function () {
         handlePhoneMonitorVolume(dom.phoneMonitorVolume.value)
       })
+    }
+    if (dom.btnPhoneMusic) dom.btnPhoneMusic.addEventListener('click', togglePhoneMusic)
+    if (dom.lyricsView) {
+      dom.lyricsView.addEventListener('scroll', function () {
+        if (Date.now() - app.lyricsView.programmaticScrollAt < 600) return
+        app.lyricsView.userScrollAt = Date.now()
+      }, { passive: true })
     }
 
     for (var e = 0; e < dom.effectBtns.length; e++) {
@@ -2759,13 +3643,17 @@
     window.addEventListener('pointercancel', settleSliderDrag)
     window.addEventListener('touchend', settleSliderDrag)
     window.addEventListener('mouseup', settleSliderDrag)
+    // 本机此前已开启歌曲播放但被浏览器自动播放策略拦截时，任意手势后重试
+    document.addEventListener('pointerdown', function () {
+      if (app.phoneMusicEnabled && app.audioBlocked) syncAudio()
+    }, true)
 
     document.addEventListener('visibilitychange', function () {
       if (document.hidden) {
-        // 切到后台时浏览器会挂起麦克风，主动停止并通知主机释放手机麦
-        if (app.phoneMic.active || app.phoneMic.starting) {
-          stopPhoneMic(false)
-          setPhoneMicTip('已切到后台，手机话筒已自动关闭', false)
+        // 切到后台时浏览器会挂起麦克风，主动停止本地监听与手机麦克风录音并通知主机
+        if (isCaptureBusy()) {
+          stopPhoneCaptureAll(false, true)
+          setMonitorTip('已切到后台，本地监听和手机麦克风录音已自动停止', false)
         }
         return
       }
@@ -2774,7 +3662,9 @@
       if (!app.wsConnected && !app.ws) scheduleReconnect(0)
     })
     window.addEventListener('pagehide', function () {
-      if (app.phoneMic.active || app.phoneMic.starting) stopPhoneMic(false)
+      if (isCaptureBusy()) {
+        stopPhoneCaptureAll(false, true)
+      }
     })
 
     window.addEventListener('offline', function () {
@@ -2813,6 +3703,7 @@
   function init() {
     cacheDom()
     loadPhoneMonitorPrefs()
+    loadPhoneMusicPref()
     app.clientId = getOrCreateClientId()
     try {
       app.audioSinkId = localStorage.getItem(SINK_KEY) || ''
@@ -2827,6 +3718,16 @@
       navigator.mediaDevices.addEventListener('devicechange', refreshSoundDevices)
     }
     setInterval(reportProgressBeat, 1000)
+    // 每秒 2 秒测一次网络时钟差，用于抵消本机与电脑之间的网络延迟
+    setInterval(sendClockPing, 2000)
+    // 持续对齐本机音乐播放进度，保持与电脑端实时时钟同步；歌词页同步更新高亮与自动滚动
+    setInterval(function () {
+      if (isPhoneMusicActive()) alignPhoneMusicAudio()
+      if (app.tab === 'lyrics') {
+        updateLyricHighlight(false)
+        tickLyricsPage()
+      }
+    }, 100)
     app.ticket = getTicketFromUrl()
     app.nickname = localStorage.getItem(NICKNAME_KEY) || ''
     var savedToken = localStorage.getItem(TOKEN_KEY)
@@ -2838,11 +3739,12 @@
         app.snapshot = cachedSnapshot
         showMain()
         render()
+        syncAudio()
         setConnectionState(navigator.onLine === false ? 'offline' : 'reconnecting')
       }
       loadSession().catch(handleSessionLoadError)
     } else {
-      // 固定网址（如 https://192.168.x.x:23333/ktv/）直接进入：没有 token 也自动加入
+      // 固定网址（如 https://192.168.x.x:23333/）直接进入：没有 token 也自动加入
       app.autoJoin = true
       ensureJoined().catch(function () {})
     }

@@ -1,8 +1,8 @@
-import { app } from 'electron'
+import { app, shell } from 'electron'
 import { mainHandle, mainOn } from '@common/mainIpc'
 import { KTV_RENDERER_EVENT_NAME } from '@common/ipcNames'
 import { handleResponse } from './bridge'
-import { startServer, stopServer, getStatus, getKtvBaseUrl, applyAcmeCertificateNow, sendSpectrum, sendPitch, notifyRecordingsChanged } from './server'
+import { startServer, stopServer, getStatus, getKtvBaseUrl, getLocalRecordingBaseUrl, applyAcmeCertificateNow, sendSpectrum, sendPitch, notifyRecordingsChanged } from './server'
 import { generateScreenApk, getScreenApkInfo } from './screenApk'
 import { getAcmeProgress, runAcmePreflight, confirmAcmeDnsChallenge, cancelAcmeDnsChallenge } from './acme'
 import { diagnose } from './diagnose'
@@ -10,7 +10,6 @@ import * as session from './session'
 import * as recordings from './recordings'
 import * as stems from './stems'
 import * as songs from './songs'
-import * as phoneMic from './phoneMic'
 import { clearLyricDiskCache, removeLyricDiskCache } from './lyric'
 import { clearCoverCache, removeCoverCache } from './covers'
 
@@ -84,21 +83,48 @@ export default () => {
       case 'setPlaybackOwner':
         return session.setPlaybackOwner(params.data.owner, params.data.clientId)
       case 'recording':
-        return session.setRecording(params.data.start)
+        return session.setRecording(params.data.start, {
+          source: params.data.source,
+          clientId: params.data.clientId,
+        })
       case 'recordingSave': {
-        const saved = await recordings.add(
-          { musicInfo: params.data.musicInfo, duration: params.data.duration },
-          Buffer.from(params.data.buffer),
-        )
+        const data = params.data
+        const recordId = data.recordId
+        if (!recordId) return { ok: false, message: '录音标识缺失' }
+        if (!recordings.hasMeta(recordId) && data.musicInfo) recordings.begin(recordId, data.musicInfo)
+        let saved = false
+        if (data.voiceBuffer && data.voiceBuffer.byteLength > 0) {
+          saved = await recordings.savePart(recordId, 'voice', Buffer.from(data.voiceBuffer), data.duration) || saved
+        }
+        if (data.accompanimentBuffer && data.accompanimentBuffer.byteLength > 0) {
+          saved = await recordings.savePart(recordId, 'accompaniment', Buffer.from(data.accompanimentBuffer), data.duration) || saved
+        }
         if (saved) notifyRecordingsChanged()
-        return saved ? { ok: true, message: '录音已保存', data: saved } : { ok: false, message: '录音保存失败' }
+        return saved ? { ok: true, message: '录音已保存' } : { ok: false, message: '录音保存失败' }
       }
       case 'recordings':
         return { ok: true, data: await recordings.list() }
+      case 'recordingsManage': {
+        const list = await recordings.list()
+        const info = await recordings.getInfo()
+        const base = getLocalRecordingBaseUrl()
+        return {
+          ...info,
+          count: list.length,
+          list: list.map(item => ({
+            ...item,
+            localUrl: base ? `${base}/${encodeURIComponent(item.id)}` : '',
+            localAccompanimentUrl: base && item.accompanimentUrl ? `${base}/${encodeURIComponent(item.id)}/accompaniment` : '',
+          })),
+        }
+      }
+      case 'recordingsOpenDir': {
+        const dir = recordings.getDirPath()
+        const err = await shell.openPath(dir)
+        return err ? { ok: false, message: `打开录音文件夹失败：${err}` } : { ok: true, message: '已打开录音文件夹' }
+      }
       case 'recordingRemove':
         return recordings.remove(params.data.id)
-      case 'recordingExport':
-        return recordings.exportOne(params.data.id)
       case 'score':
         return session.applyScore(params.data)
       case 'scoreReset':
@@ -149,8 +175,6 @@ export default () => {
         songs.flush()
         return { ok: true, message: `已删除缓存：${musicInfo.name || '未知歌曲'}`, info: await stems.getCacheInfo() }
       }
-      case 'phoneMics':
-        return phoneMic.getActiveMics()
       case 'screenApkGenerate': {
         const current = getStatus()
         if (!current.status) return { ok: false, message: 'K歌服务未启动，无法生成大屏 APK' }

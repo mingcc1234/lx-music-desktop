@@ -63,9 +63,11 @@ export const getScreenApkInfo = (baseUrl: string): ScreenApkInfo | null => {
   if (!meta) return null
   return {
     ...meta,
-    url: `${baseUrl}/ktv/apk/${encodeURIComponent(meta.fileName)}?v=${meta.at}`,
+    url: `${baseUrl}/d`,
   }
 }
+
+export const getCurrentScreenApkFileName = () => getScreenApkMeta()?.fileName ?? ''
 
 export const generateScreenApk = (options: {
   screenUrl: string
@@ -97,7 +99,7 @@ export const generateScreenApk = (options: {
       message: '大屏 APK 已生成',
       data: {
         ...meta,
-        url: `${options.baseUrl}/ktv/apk/${encodeURIComponent(APK_FILE_NAME)}?v=${meta.at}`,
+        url: `${options.baseUrl}/d`,
       },
     }
   } catch (err: any) {

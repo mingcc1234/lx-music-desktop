@@ -1,19 +1,23 @@
 import path from 'node:path'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
-import { app } from 'electron'
 import { randomBytes } from 'node:crypto'
 
 // 录音总容量上限（LRU 淘汰最旧的），默认 500MB
-const MAX_TOTAL_BYTES = 500 * 1024 * 1024
+export const MAX_TOTAL_BYTES = 500 * 1024 * 1024
 const INDEX_FILE = 'index.json'
+
+export type RecordingPart = 'voice' | 'accompaniment'
 
 interface RecordingMeta {
   id: string
   name: string
   singer: string
   source: string
+  // 人声轨文件名（录音主文件）
   file: string
+  // 伴奏轨文件名（同步录制，存在时可在回放时叠加伴奏）
+  accompanimentFile?: string
   size: number
   duration: number
   createdAt: number
@@ -22,6 +26,8 @@ interface RecordingMeta {
 
 let indexCache: RecordingMeta[] | null = null
 
+export const createId = () => `r_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`
+
 const getDir = () => path.join((global as any).lxDataPath ?? '', 'ktv', 'recordings')
 
 const ensureDir = () => {
@@ -29,6 +35,9 @@ const ensureDir = () => {
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
   return dir
 }
+
+// 所有录音文件（人声轨、伴奏轨、索引）统一存放在这个文件夹
+export const getDirPath = () => ensureDir()
 
 const getIndexPath = () => path.join(ensureDir(), INDEX_FILE)
 
@@ -52,6 +61,21 @@ const writeIndex = (list: RecordingMeta[]) => {
   }
 }
 
+const getFileSize = async(filePath: string): Promise<number> => {
+  try {
+    return (await fsp.stat(filePath)).size
+  } catch {
+    return 0
+  }
+}
+
+const calcMetaSize = async(meta: RecordingMeta): Promise<number> => {
+  const dir = getDir()
+  let size = await getFileSize(path.join(dir, meta.file))
+  if (meta.accompanimentFile) size += await getFileSize(path.join(dir, meta.accompanimentFile))
+  return size
+}
+
 // 超出容量上限时按时间从旧到新淘汰，至少保留一条
 const enforceLimit = async() => {
   const dir = getDir()
@@ -66,8 +90,70 @@ const enforceLimit = async() => {
     try {
       await fsp.unlink(path.join(dir, oldest.file))
     } catch {}
+    if (oldest.accompanimentFile) {
+      try {
+        await fsp.unlink(path.join(dir, oldest.accompanimentFile))
+      } catch {}
+    }
   }
   if (changed) writeIndex(list)
+}
+
+// 录音开始时先登记元信息，保证手机人声上传与电脑伴奏保存到达顺序任意都能归并到同一首
+export const begin = (id: string, musicInfo: LX.Music.MusicInfo): void => {
+  if (!id || !musicInfo) return
+  ensureDir()
+  const list = readIndex()
+  const existed = list.find(item => item.id == id)
+  if (existed) {
+    existed.musicInfo = musicInfo
+    existed.name = musicInfo.name ?? '未命名'
+    existed.singer = musicInfo.singer ?? ''
+    existed.source = musicInfo.source ?? ''
+  } else {
+    list.push({
+      id,
+      name: musicInfo.name ?? '未命名',
+      singer: musicInfo.singer ?? '',
+      source: musicInfo.source ?? '',
+      file: `${id}.webm`,
+      size: 0,
+      duration: 0,
+      createdAt: Date.now(),
+      musicInfo,
+    })
+  }
+  writeIndex(list)
+}
+
+export const hasMeta = (id: string): boolean => readIndex().some(item => item.id == id)
+
+// 保存某一轨录音：human 人声轨（手机上传或电脑录制）/ accompaniment 电脑同步录制的伴奏轨
+export const savePart = async(
+  id: string,
+  part: RecordingPart,
+  buffer: Buffer,
+  duration?: number,
+): Promise<boolean> => {
+  if (!id || !buffer?.length) return false
+  const list = readIndex()
+  const meta = list.find(item => item.id == id)
+  if (!meta) return false
+  const dir = ensureDir()
+  const fileName = part == 'voice' ? meta.file : (meta.accompanimentFile ?? `${id}.accomp.webm`)
+  try {
+    await fsp.writeFile(path.join(dir, fileName), buffer)
+  } catch (err) {
+    console.error('Write KTV recording failed:', err)
+    return false
+  }
+  if (part == 'accompaniment') meta.accompanimentFile = fileName
+  const numDuration = Number(duration)
+  if (Number.isFinite(numDuration) && numDuration > 0) meta.duration = numDuration
+  meta.size = await calcMetaSize(meta)
+  writeIndex(list)
+  await enforceLimit()
+  return true
 }
 
 export const list = async(): Promise<LX.Ktv.RecordingItem[]> => {
@@ -75,61 +161,44 @@ export const list = async(): Promise<LX.Ktv.RecordingItem[]> => {
   const result: LX.Ktv.RecordingItem[] = []
   for (const meta of readIndex()) {
     const filePath = path.join(dir, meta.file)
-    let size = meta.size
+    let size = 0
     try {
       size = (await fsp.stat(filePath)).size
     } catch {
-      // 文件缺失，跳过
+      // 人声轨尚未到达（手机录音上传中）或文件缺失，不展示
       continue
     }
-    result.push({
+    let accompaniment = false
+    const accompanimentFile = meta.accompanimentFile
+    if (accompanimentFile) {
+      const exists = await fsp.stat(path.join(dir, accompanimentFile)).then(stat => stat.size > 0).catch(() => false)
+      if (exists) {
+        accompaniment = true
+        size += await getFileSize(path.join(dir, accompanimentFile))
+      }
+    }
+    const item: LX.Ktv.RecordingItem = {
       id: meta.id,
       musicInfo: meta.musicInfo,
       size,
       duration: meta.duration,
       createdAt: meta.createdAt,
       url: `/ktv/recording/${encodeURIComponent(meta.id)}`,
-    })
+    }
+    if (accompaniment) item.accompanimentUrl = `/ktv/recording/${encodeURIComponent(meta.id)}/accompaniment`
+    result.push(item)
   }
   return result.sort((a, b) => b.createdAt - a.createdAt)
 }
 
-export const add = async(
-  info: { musicInfo: LX.Music.MusicInfo, duration?: number },
-  buffer: Buffer,
-): Promise<LX.Ktv.RecordingItem | null> => {
-  if (!buffer?.length) return null
-  const dir = ensureDir()
-  const id = `r_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`
-  const file = `${id}.webm`
-  try {
-    await fsp.writeFile(path.join(dir, file), buffer)
-  } catch (err) {
-    console.error('Write KTV recording failed:', err)
-    return null
-  }
-  const meta: RecordingMeta = {
-    id,
-    name: info.musicInfo?.name ?? '未命名',
-    singer: info.musicInfo?.singer ?? '',
-    source: info.musicInfo?.source ?? '',
-    file,
-    size: buffer.length,
-    duration: Number(info.duration) || 0,
-    createdAt: Date.now(),
-    musicInfo: info.musicInfo,
-  }
-  const list = readIndex()
-  list.push(meta)
-  writeIndex(list)
-  await enforceLimit()
+// 录音文件夹信息（供桌面端录音管理模块展示）
+export const getInfo = async(): Promise<{ dir: string, usedBytes: number, maxBytes: number, count: number }> => {
+  const items = await list()
   return {
-    id,
-    musicInfo: meta.musicInfo,
-    size: meta.size,
-    duration: meta.duration,
-    createdAt: meta.createdAt,
-    url: `/ktv/recording/${encodeURIComponent(id)}`,
+    dir: ensureDir(),
+    usedBytes: items.reduce((sum, item) => sum + (Number(item.size) || 0), 0),
+    maxBytes: MAX_TOTAL_BYTES,
+    count: items.length,
   }
 }
 
@@ -137,40 +206,36 @@ export const remove = async(id: string): Promise<{ ok: boolean, message: string 
   const list = readIndex()
   const found = list.find(item => item.id == id)
   if (!found) return { ok: false, message: '录音不存在' }
+  const dir = getDir()
   try {
-    await fsp.unlink(path.join(getDir(), found.file))
+    await fsp.unlink(path.join(dir, found.file))
   } catch {}
+  if (found.accompanimentFile) {
+    try {
+      await fsp.unlink(path.join(dir, found.accompanimentFile))
+    } catch {}
+  }
   writeIndex(list.filter(item => item.id != id))
   return { ok: true, message: '已删除' }
 }
 
-export const getFilePath = (id: string): { file: string, meta: RecordingMeta } | null => {
+export const getFilePath = (id: string, part: RecordingPart = 'voice'): { file: string, meta: RecordingMeta } | null => {
   const found = readIndex().find(item => item.id == id)
   if (!found) return null
-  const file = path.join(getDir(), found.file)
+  const fileName = part == 'accompaniment' ? found.accompanimentFile : found.file
+  if (!fileName) return null
+  const file = path.join(getDir(), fileName)
   if (!fs.existsSync(file)) return null
   return { file, meta: found }
 }
 
 const sanitize = (text: string) => String(text ?? '').replace(/[\\/:*?"<>|]/g, '_').trim().slice(0, 60)
 
-// 导出到系统下载目录
-export const exportOne = async(id: string): Promise<{ ok: boolean, message: string, path?: string }> => {
-  const found = getFilePath(id)
-  if (!found) return { ok: false, message: '录音不存在' }
-  const base = sanitize(`${found.meta.name}-${found.meta.singer}`) || 'ktv-recording'
-  let target = path.join(app.getPath('downloads'), `${base}.webm`)
-  let i = 1
-  while (fs.existsSync(target)) {
-    target = path.join(app.getPath('downloads'), `${base}-${i}.webm`)
-    i++
-  }
-  try {
-    await fsp.copyFile(found.file, target)
-  } catch (err: any) {
-    return { ok: false, message: err?.message ?? '导出失败' }
-  }
-  return { ok: true, message: `已导出到下载目录：${path.basename(target)}`, path: target }
+// 下载到手机/浏览器时使用的文件名
+export const getDownloadFileName = (id: string, part: RecordingPart = 'voice'): string => {
+  const meta = readIndex().find(item => item.id == id)
+  const base = sanitize(meta ? [meta.name, meta.singer].filter(Boolean).join('-') : '') || 'ktv-recording'
+  return `${base}${part == 'accompaniment' ? '-伴奏' : ''}.webm`
 }
 
 export const reset = () => {

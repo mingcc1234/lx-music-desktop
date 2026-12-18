@@ -34,6 +34,19 @@ declare namespace LX {
       mute: boolean
     }
 
+    // 电脑端实时播放进度时钟：progress 为服务器时间 at 时刻的进度，用于各端对齐播放
+    interface PlaybackSync {
+      queueId: string
+      status: 'playing' | 'paused' | 'stoped'
+      progress: number
+      duration: number
+      // 服务器采样时间戳（毫秒）
+      at: number
+      playbackOwner: PlaybackOwner
+      browserClientId: string
+      revision: number
+    }
+
     interface LyricSettings {
       // 字号档位：0 偏小 / 1 标准 / 2 偏大
       font: number
@@ -142,6 +155,8 @@ declare namespace LX {
       coverUrl: string
       // 是否正在录音
       recording: boolean
+      // 当前录音信息（录音中才有值，用于手机按统一时间点开始本地录制）
+      recordingInfo: RecordingInfo | null
       // 当前歌曲的伴奏分轨处理进度（无则 null）
       stem: StemProgress | null
       // 当前歌曲与已点队列各歌曲的伴奏分轨处理进度（按 musicId 索引，就绪/空闲的不在其中）
@@ -150,6 +165,22 @@ declare namespace LX {
       stemReady: Record<string, boolean>
       // 最近一次演唱的娱乐评分（无则 null）
       lastScore: ScoreResult | null
+      // 实时播放进度时钟（供大屏/手机对齐播放）
+      sync: PlaybackSync
+    }
+
+    // 录音来源：手机麦克风本地录制 / 电脑麦克风
+    type RecordingSource = 'phone' | 'desktop'
+
+    // 当前录音信息
+    interface RecordingInfo {
+      id: string
+      source: RecordingSource
+      // 选择手机麦克风录音的手机客户端标识
+      clientId: string
+      // 统一开始时间（服务器时间戳，毫秒）
+      startAt: number
+      musicInfo: LX.Music.MusicInfo
     }
 
     // 录音条目
@@ -159,7 +190,25 @@ declare namespace LX {
       size: number
       duration: number
       createdAt: number
+      // 人声轨（仅录音）访问地址
       url: string
+      // 伴奏轨访问地址（有同步录制伴奏时提供）
+      accompanimentUrl?: string
+    }
+
+    // 桌面端管理录音用的条目：附带本机可直接播放的地址
+    interface RecordingManageItem extends RecordingItem {
+      localUrl: string
+      localAccompanimentUrl: string
+    }
+
+    // 录音文件夹与录音列表
+    interface RecordingsInfo {
+      dir: string
+      usedBytes: number
+      maxBytes: number
+      count: number
+      list: RecordingManageItem[]
     }
 
     // 娱乐评分（音准 + 节奏合成的 0~100 分，明示非专业）
@@ -171,24 +220,6 @@ declare namespace LX {
       rhythmScore: number
       hitRate: number
       at: number
-    }
-
-    // 手机麦克风客户端信息
-    interface PhoneMicInfo {
-      clientId: string
-      nickname: string
-      sampleRate: number
-      frames: number
-      connectedAt: number
-    }
-
-    // 主进程下发给渲染进程的手机麦克风事件：在线列表或单帧 PCM 音频
-    type PhoneMicEvent = {
-      type: 'state'
-      data: { mics: PhoneMicInfo[] }
-    } | {
-      type: 'audio'
-      data: { clientId: string, seq: number, sampleRate: number, pcm: ArrayBuffer }
     }
 
     // Let's Encrypt 证书申请/续期进度
@@ -300,11 +331,12 @@ declare namespace LX {
     | Action<'spectrum', { data: number[] }>
     | Action<'pitch', { freq: number, rms: number }>
     | Action<'setPlaybackOwner', { owner: PlaybackOwner, clientId?: string }>
-    | Action<'recording', { start: boolean }>
-    | Action<'recordingSave', { musicInfo: LX.Music.MusicInfo, duration: number, buffer: ArrayBuffer }>
+    | Action<'recording', { start: boolean, source?: RecordingSource, clientId?: string }>
+    | Action<'recordingSave', { recordId: string, musicInfo?: LX.Music.MusicInfo, duration: number, voiceBuffer?: ArrayBuffer, accompanimentBuffer?: ArrayBuffer }>
     | Action<'recordings'>
+    | Action<'recordingsManage'>
+    | Action<'recordingsOpenDir'>
     | Action<'recordingRemove', { id: string }>
-    | Action<'recordingExport', { id: string }>
     | Action<'score', { score: number, pitchScore: number, rhythmScore: number, hitRate: number }>
     | Action<'scoreReset'>
     | Action<'songs'>
@@ -322,7 +354,6 @@ declare namespace LX {
     | Action<'cacheOpen'>
     | Action<'cacheSetMax', { maxGb: number }>
     | Action<'cacheClear'>
-    | Action<'phoneMics'>
     | Action<'screenApkGenerate'>
     | Action<'screenApkInfo'>
     | Action<'acmeProgress'>
@@ -374,7 +405,7 @@ declare namespace LX {
 
     interface BridgeRequest {
       id: string
-      method: 'ping' | 'search' | 'play' | 'stop' | 'lyric' | 'precheck' | 'hot' | 'effect' | 'getUrl' | 'pic' | 'recordStart' | 'recordStop' | 'scoreSnapshot'
+      method: 'ping' | 'search' | 'play' | 'stop' | 'lyric' | 'precheck' | 'hot' | 'effect' | 'getUrl' | 'pic' | 'recordStart' | 'recordStop' | 'outputMute' | 'scoreSnapshot'
       params?: any
     }
 

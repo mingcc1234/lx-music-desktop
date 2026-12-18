@@ -1582,6 +1582,24 @@ em {
   gap: 8px;
 }
 
+.mic-auto-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-left: 70px;
+  margin-top: -4px;
+  font-size: 12.5px;
+  color: var(--dim);
+  cursor: pointer;
+  user-select: none;
+}
+
+.mic-auto-row input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--brand);
+}
+
 .seg--fill {
   display: flex;
   width: 100%;
@@ -1609,6 +1627,16 @@ em {
 
 .output-ctrl .seg {
   flex: 1;
+}
+
+.output-ctrl__music-btn {
+  flex: 1;
+  min-width: 0;
+  min-height: 34px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 10px;
+  font-size: 13px;
 }
 
 .output-ctrl__select {
@@ -1671,7 +1699,136 @@ em {
   justify-content: flex-end;
 }
 
-/* ---------- 手机当话筒 ---------- */
+/* ---------- 歌词页 ---------- */
+
+.lyrics-view {
+  --kf: 1;
+  position: relative;
+  height: clamp(340px, 56vh, 500px);
+  margin-top: 6px;
+  padding: 200px 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  border-radius: 20px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: linear-gradient(160deg, rgba(255, 255, 255, 0.05), rgba(255, 255, 255, 0.012));
+  -webkit-mask-image: linear-gradient(180deg, transparent 0, #000 16%, #000 86%, transparent 100%);
+  mask-image: linear-gradient(180deg, transparent 0, #000 16%, #000 86%, transparent 100%);
+}
+
+.lyrics-view::-webkit-scrollbar {
+  display: none;
+}
+
+.lyrics-view[data-font="0"] {
+  --kf: 0.86;
+}
+
+.lyrics-view[data-font="2"] {
+  --kf: 1.15;
+}
+
+.lyrics-list {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+}
+
+.lyric-line {
+  width: 100%;
+  padding: 0 12px;
+  text-align: center;
+  font-size: calc(clamp(15px, 4.3vw, 21px) * var(--kf));
+  font-weight: 600;
+  line-height: 1.4;
+  color: rgba(255, 255, 255, 0.26);
+  cursor: pointer;
+  transition: color 0.22s ease, font-size 0.22s ease;
+  overflow-wrap: anywhere;
+}
+
+.lyric-line.is-past {
+  color: rgba(255, 255, 255, 0.36);
+}
+
+.lyric-line.is-active {
+  color: #fff;
+  font-size: calc(clamp(18px, 5.1vw, 25px) * var(--kf));
+  text-shadow: 0 0 22px rgba(255, 77, 126, 0.42);
+}
+
+.lyric-line .w {
+  transition: color 0.12s linear;
+}
+
+.lyric-line.is-active .w {
+  color: rgba(255, 255, 255, 0.52);
+}
+
+.lyric-line.is-active .w.is-sung {
+  color: #fff;
+}
+
+.lyric-line.is-active .w.is-current {
+  color: #ffd166;
+  text-shadow: 0 0 16px rgba(255, 209, 102, 0.65);
+}
+
+.lyrics-empty {
+  margin: 0;
+  padding: 70px 0;
+  text-align: center;
+  font-size: 14px;
+  color: var(--dim-2);
+}
+
+/* ---------- 手机本地监听 / 录音 ---------- */
+
+.record-source {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 4px 2px 2px;
+}
+
+.record-source .vocal-ctrl__label {
+  flex: none;
+  font-size: 12px;
+  color: var(--dim);
+}
+
+.record-source .seg {
+  flex: 1;
+}
+
+.recording-player {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.recording-player__time {
+  flex: none;
+  min-width: 34px;
+  font-size: 11px;
+  color: var(--dim);
+}
+
+.recording-player__range {
+  flex: 1;
+  min-width: 0;
+}
+
+.phone-mic-card .list-head {
+  margin: 0;
+}
 
 .phone-mic-card {
   margin-top: 12px;
@@ -1723,6 +1880,18 @@ em {
   color: #fff;
 }
 
+.btn--music {
+  min-height: 40px;
+  font-size: 14px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text);
+}
+
+.btn--music.is-active {
+  background: linear-gradient(135deg, #2f6df6, #4f9bff);
+  color: #fff;
+}
+
 .phone-mic-monitor-row {
   display: flex;
   align-items: center;
@@ -1759,6 +1928,22 @@ em {
 
 .phone-mic-tip.is-error {
   color: #ff8a9b;
+}
+
+.phone-mic-auto {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--dim);
+  cursor: pointer;
+  user-select: none;
+}
+
+.phone-mic-auto input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--brand);
 }
 
 /* ---------- 提示 ---------- */

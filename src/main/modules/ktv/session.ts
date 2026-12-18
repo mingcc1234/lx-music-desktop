@@ -7,6 +7,7 @@ import { request } from './bridge'
 import { getSessionId, getNickname } from './auth'
 import * as stemsStore from './stems'
 import * as covers from './covers'
+import * as recordings from './recordings'
 
 const NOTIFY_THROTTLE = 250
 const NEXT_COOLDOWN = 2000
@@ -60,14 +61,29 @@ let browserState: { status: 'playing' | 'paused' | 'stoped', progress: number, d
   progress: 0,
   duration: 0,
 }
+// 进度采样时间，用于实时进度时钟在两次上报之间按播放速度外推
+let browserProgressAt = Date.now()
+let hostSyncAt = Date.now()
+
+// 两次进度采样之间按 1 倍速外推；超过上限说明采样已中断，避免无限外推
+const extrapolateProgress = (baseProgress: number, playing: boolean, sampledAt: number, now = Date.now()) => {
+  let progress = Number(baseProgress) || 0
+  if (playing) progress += Math.min(Math.max(0, now - (sampledAt || now)) / 1000, 5)
+  return progress < 0 ? 0 : progress
+}
+const getHostLiveProgress = (now = Date.now()) => {
+  const host = global.lx.player_status
+  return extrapolateProgress(host.progress, host.status == 'playing' && !!host.isKtv, hostSyncAt, now)
+}
+const getBrowserLiveProgress = (now = Date.now()) => {
+  return extrapolateProgress(browserState.progress, browserState.status == 'playing', browserProgressAt, now)
+}
 // 桌面端主机当前已加载的歌曲 id：暂停后保留音频资源，切回电脑时可直接续播
 let hostLoadedMusicId = ''
 // 主机是否处于「已暂停但保留资源」的挂起状态
 let hostSuspended = false
 // 已切到仅大屏发声，但大屏尚未真正开声：主机暂时继续发声，等大屏开声后再暂停，避免切换过程静音
 let hostPendingStop = false
-// 是否正在录音
-let recording = false
 // 当前歌曲与已点队列的伴奏分轨处理进度（按 musicId 索引）
 let stems: Record<string, LX.Ktv.StemProgress> = {}
 // 最近一次演唱评分
@@ -153,7 +169,11 @@ export const playEffect = (kind: LX.Ktv.EffectKind): { ok: boolean, message: str
   return { ok: true, message: 'ok' }
 }
 
-export const setPlaybackOwner = (owner: LX.Ktv.PlaybackOwner, clientId?: string): { ok: boolean, message: string } => {
+export const setPlaybackOwner = (
+  owner: LX.Ktv.PlaybackOwner,
+  clientId?: string,
+  persist = true,
+): { ok: boolean, message: string } => {
   if (owner != 'desktop' && owner != 'browser' && owner != 'both') return { ok: false, message: '发声模式无效' }
   const rawClientId = typeof clientId == 'string' ? clientId.trim().slice(0, 64) : ''
   // 仅电视大屏允许作为浏览器发声端，手机端不参与发声
@@ -170,8 +190,8 @@ export const setPlaybackOwner = (owner: LX.Ktv.PlaybackOwner, clientId?: string)
   const prevOwner = playbackOwner
   const prevBrowserStatus = browserState.status
   playbackOwner = owner
-  // 保存发声渠道，下次启动仍沿用
-  global.lx.event_app.update_config({ 'ktv.playbackOwner': owner })
+  // 保存发声渠道，下次启动仍沿用（录音临时切换不写入配置）
+  if (persist) global.lx.event_app.update_config({ 'ktv.playbackOwner': owner })
   if (owner == 'desktop') {
     browserClientId = ''
     playUrl = ''
@@ -186,9 +206,10 @@ export const setPlaybackOwner = (owner: LX.Ktv.PlaybackOwner, clientId?: string)
     const host = global.lx.player_status
     browserState = {
       status: host.status == 'playing' ? 'playing' : host.status == 'paused' ? 'paused' : 'stoped',
-      progress: host.progress || 0,
+      progress: getHostLiveProgress(),
       duration: host.duration || parseInterval(nowPlaying?.musicInfo.interval),
     }
+    browserProgressAt = Date.now()
     const hostPlaying = host.status == 'playing'
     const hostHasCurrent = !!host.isKtv && !!nowPlaying && (
       hostLoadedMusicId == nowPlaying.musicInfo.id ||
@@ -205,9 +226,10 @@ export const setPlaybackOwner = (owner: LX.Ktv.PlaybackOwner, clientId?: string)
     }
   } else {
     // 桌面/同时发声：状态与进度以主机播放器为准，浏览器 <audio> 只做跟随
-    const progress = browserState.progress
+    const progress = getBrowserLiveProgress()
     if (prevOwner == 'browser') resumeHost(progress, prevBrowserStatus)
     browserState = { status: 'stoped', progress: 0, duration: 0 }
+    browserProgressAt = Date.now()
   }
   stateRevision++
   scheduleUpdate()
@@ -286,37 +308,136 @@ export const isBrowserOwner = () => playbackOwner != 'desktop'
 
 export const getPlaybackOwner = (): LX.Ktv.PlaybackOwner => playbackOwner
 
+// 录音：手机本地录制与电脑同步录制共用统一时间点，减少两轨起始偏差
+const RECORD_START_DELAY = 600
+
+let recording = false
+let recordingId = ''
+let recordingSource: LX.Ktv.RecordingSource = 'desktop'
+let recordingClientId = ''
+let recordingStartAt = 0
+let recordingMusicInfo: LX.Music.MusicInfo | null = null
+// 仅大屏发声时录音：临时让主机静音播放同一首歌用于录制，结束后恢复仅大屏
+let recordingTempHost = false
+let recordingRestoreClientId = ''
+let recordingOutputMuted = false
+
 export const getRecordingState = () => recording
-export const setRecordingState = (value: boolean) => {
-  recording = value
-  scheduleUpdate()
+
+const unmuteRecordingOutput = () => {
+  if (!recordingOutputMuted) return
+  recordingOutputMuted = false
+  void request('outputMute', { muted: false }).catch(() => {})
 }
 
-// 手机话筒接入时默认关闭混响，降低延迟感与房间声反馈；用户仍可在演唱中手动再开启
-export const resetReverbForPhoneMic = () => {
-  if (reverb == 'off') return
-  reverb = 'off'
-  schedulePersist()
-  scheduleUpdate()
+// 仅大屏发声时进入临时主机录制：静音电脑输出 -> 临时切到「电脑 + 大屏」续播 -> 等主机开播后再开始录
+const startBrowserModeRecording = async() => {
+  recordingTempHost = true
+  recordingRestoreClientId = browserClientId
+  try {
+    await request('outputMute', { muted: true })
+  } catch {}
+  recordingOutputMuted = true
+  if (!recording || playbackOwner != 'browser') {
+    await finishBrowserRecordingMode()
+    return
+  }
+  setPlaybackOwner('both', undefined, false)
+  const deadline = Date.now() + 3000
+  for (;;) {
+    if (!recording || Date.now() >= deadline) break
+    const host = global.lx.player_status
+    if (host.isKtv && host.status == 'playing') break
+    await new Promise(resolve => setTimeout(resolve, 80))
+  }
+  if (!recording) {
+    await finishBrowserRecordingMode()
+    return
+  }
+  startRecordingTrack()
 }
 
-// 录音开关：仅主机发声（桌面 / 同时）时可录
-export const setRecording = (start: boolean): { ok: boolean, message: string } => {
-  if (start && playbackOwner == 'browser') return { ok: false, message: '浏览器发声模式下不支持录音' }
+// 结束临时主机录制：切回仅大屏、暂停主机并恢复电脑输出音量
+const finishBrowserRecordingMode = async() => {
+  if (!recordingTempHost) return
+  const clientId = recordingRestoreClientId
+  recordingTempHost = false
+  recordingRestoreClientId = ''
+  setPlaybackOwner('browser', clientId || undefined, false)
+  if (global.lx.player_status.status == 'playing') {
+    hostPendingStop = false
+    hostSuspended = !!nowPlaying && hostLoadedMusicId == nowPlaying.musicInfo.id
+    sendControl('pause')
+  }
+  const deadline = Date.now() + 600
+  for (;;) {
+    if (!recordingOutputMuted || Date.now() >= deadline) break
+    if (global.lx.player_status.status != 'playing') break
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
+  unmuteRecordingOutput()
+}
+
+const clearRecordingState = () => {
+  recording = false
+  recordingId = ''
+  recordingSource = 'desktop'
+  recordingClientId = ''
+  recordingStartAt = 0
+  recordingMusicInfo = null
+}
+
+// 当前有正在演唱的歌曲时，为本次录音生成统一标识与开始时间并通知渲染端录制伴奏轨/人声轨；
+// 未点歌时先处于待录状态，开唱后自动开始录制
+const startRecordingTrack = () => {
+  if (!recording || recordingId) return
+  const musicInfo = nowPlaying?.musicInfo
+  if (!musicInfo) return
+  const id = recordings.createId()
+  const startAt = Date.now() + RECORD_START_DELAY
+  const source = recordingSource
+  recordingId = id
+  recordingStartAt = startAt
+  recordingMusicInfo = musicInfo
+  recordings.begin(id, musicInfo)
+  scheduleUpdate()
+  const fail = () => {
+    if (recordingId != id) return
+    clearRecordingState()
+    scheduleUpdate()
+    emitNotice('录音启动失败，请检查麦克风与播放状态')
+    if (recordingTempHost) void finishBrowserRecordingMode()
+  }
+  void request<boolean>('recordStart', { musicInfo, recordId: id, source, startAt }).then((ok) => {
+    if (!ok) fail()
+  }).catch(fail)
+}
+
+// 录音开关：桌面/同时发声由主机录音；仅大屏发声时临时静音主机播放用于录制；source 可选手机麦克风或电脑麦克风
+export const setRecording = (
+  start: boolean,
+  options?: { source?: string, clientId?: string },
+): { ok: boolean, message: string } => {
   if (start == recording) return { ok: true, message: 'ok' }
-  recording = start
-  scheduleUpdate()
   if (start) {
-    if (nowPlaying) {
-      void request<boolean>('recordStart', { musicInfo: nowPlaying.musicInfo }).then((ok) => {
-        if (ok) return
-        recording = false
-        scheduleUpdate()
-        emitNotice('录音启动失败，请检查麦克风与播放状态')
-      }).catch(() => {})
-    }
+    const source: LX.Ktv.RecordingSource = options?.source == 'phone' ? 'phone' : 'desktop'
+    const clientId = typeof options?.clientId == 'string' ? options.clientId.trim().slice(0, 64) : ''
+    if (source == 'phone' && !clientId) return { ok: false, message: '手机录音标识无效' }
+    recording = true
+    recordingId = ''
+    recordingSource = source
+    recordingClientId = source == 'phone' ? clientId : ''
+    recordingStartAt = 0
+    recordingMusicInfo = null
+    scheduleUpdate()
+    if (playbackOwner == 'browser') void startBrowserModeRecording()
+    else startRecordingTrack()
   } else {
-    void request('recordStop').catch(() => {})
+    const hadTrack = !!recordingId
+    clearRecordingState()
+    scheduleUpdate()
+    if (hadTrack) void request('recordStop').catch(() => {})
+    if (recordingTempHost) void finishBrowserRecordingMode()
   }
   return { ok: true, message: 'ok' }
 }
@@ -566,6 +687,53 @@ const getState = (): LX.Ktv.PlaybackState => {
   }
 }
 
+// 电脑端实时播放进度时钟：以电脑播放器（或大屏上报）的最近一次采样为基准外推到当前时刻
+export const getPlaybackSync = (): LX.Ktv.PlaybackSync => {
+  const now = Date.now()
+  let status: LX.Ktv.PlaybackSync['status'] = 'stoped'
+  let baseProgress = 0
+  let duration = parseInterval(nowPlaying?.musicInfo.interval)
+  let sampledAt = now
+  if (!nowPlaying) {
+    status = 'stoped'
+    baseProgress = 0
+  } else if (playbackOwner == 'browser') {
+    status = browserState.status == 'playing' ? 'playing' : browserState.status == 'paused' ? 'paused' : 'stoped'
+    baseProgress = Number(browserState.progress) || 0
+    duration = Number(browserState.duration) || duration
+    sampledAt = browserProgressAt || now
+  } else {
+    const host = global.lx.player_status
+    if (host.isKtv) {
+      status = host.status == 'playing' ? 'playing' : host.status == 'paused' ? 'paused' : 'stoped'
+      baseProgress = Number(host.progress) || 0
+      duration = Number(host.duration) || duration
+      sampledAt = hostSyncAt || now
+    } else {
+      status = 'paused'
+      baseProgress = 0
+      sampledAt = now
+    }
+  }
+  let progress = baseProgress
+  if (status == 'playing') {
+    // 两次进度采样之间按 1 倍速外推；超过上限说明采样已中断，避免无限外推
+    progress += Math.min(Math.max(0, now - sampledAt) / 1000, 5)
+  }
+  if (progress < 0) progress = 0
+  if (duration > 0 && progress > duration) progress = duration
+  return {
+    queueId: nowPlaying?.queueId ?? '',
+    status,
+    progress,
+    duration,
+    at: now,
+    playbackOwner,
+    browserClientId: playbackOwner == 'desktop' ? '' : browserClientId,
+    revision: stateRevision,
+  }
+}
+
 export const getSnapshot = (): LX.Ktv.SessionSnapshot => {
   const currentStem = getCurrentStem()
   return {
@@ -576,6 +744,7 @@ export const getSnapshot = (): LX.Ktv.SessionSnapshot => {
     history: history.map(item => ({ ...item })),
     guests: [...guests],
     state: getState(),
+    sync: getPlaybackSync(),
     lyric: { ...lyric },
     countdown: global.lx.appSetting['ktv.countdown'] ?? true,
     vocalMode,
@@ -587,10 +756,20 @@ export const getSnapshot = (): LX.Ktv.SessionSnapshot => {
     reverb,
     playbackOwner,
     browserClientId: playbackOwner == 'desktop' ? '' : browserClientId,
-    playUrl: playbackOwner == 'desktop' ? '' : getPlayUrl(),
-    playVocalUrl: playbackOwner == 'desktop' ? '' : getVocalUrl(),
+    // 始终下发当前歌曲的播放地址：电脑/大屏按发声渠道使用，手机也可按各自开关单独跟随播放
+    playUrl: getPlayUrl(),
+    playVocalUrl: getVocalUrl(),
     coverUrl: covers.getCachedCoverUrl(nowPlaying?.musicInfo),
     recording,
+    recordingInfo: recording && recordingId && recordingMusicInfo
+      ? {
+          id: recordingId,
+          source: recordingSource,
+          clientId: recordingClientId,
+          startAt: recordingStartAt,
+          musicInfo: recordingMusicInfo,
+        }
+      : null,
     stem: currentStem ? { ...currentStem } : null,
     stems: Object.fromEntries(Object.entries(stems).map(([id, item]) => [id, { ...item }])),
     stemReady: getStemReadyMap(),
@@ -854,6 +1033,7 @@ export const dispatchNext = async(): Promise<boolean> => {
   }
   if (!next) {
     if (nowPlaying) {
+      if (recording) setRecording(false)
       nowPlaying = null
       playUrl = ''
       lastScore = null
@@ -863,6 +1043,7 @@ export const dispatchNext = async(): Promise<boolean> => {
       hostSuspended = false
       hostPendingStop = false
       browserState = { status: 'stoped', progress: 0, duration: 0 }
+      browserProgressAt = Date.now()
       stateRevision++
       schedulePersist()
       scheduleUpdate()
@@ -888,6 +1069,7 @@ export const dispatchNext = async(): Promise<boolean> => {
     }
     // 模式 B：不驱动主机播放器，广播新地址让大屏浏览器自行加载播放
     browserState = { status: 'playing', progress: 0, duration: parseInterval(next.musicInfo.interval) }
+    browserProgressAt = Date.now()
     stateRevision++
     scheduleUpdate()
     dispatchState.busy = false
@@ -899,10 +1081,11 @@ export const dispatchNext = async(): Promise<boolean> => {
     hostLoadedMusicId = next.musicInfo.id
     hostSuspended = false
     hostPendingStop = false
-    if (recording) void request('recordStart', { musicInfo: next.musicInfo }).catch(() => {})
+    if (recording) startRecordingTrack()
     return true
   } catch (err: any) {
     queue.unshift(next)
+    if (recording) setRecording(false)
     nowPlaying = null
     playUrl = ''
     lastScore = null
@@ -912,6 +1095,7 @@ export const dispatchNext = async(): Promise<boolean> => {
     hostSuspended = false
     hostPendingStop = false
     browserState = { status: 'stoped', progress: 0, duration: 0 }
+    browserProgressAt = Date.now()
     stateRevision++
     schedulePersist()
     scheduleUpdate()
@@ -925,7 +1109,7 @@ export const dispatchNext = async(): Promise<boolean> => {
 export const handleEnded = () => {
   // 桌面发声时只有主机确实在播放 KTV 歌曲才允许推进队列，避免普通播放结束误触发切歌
   if (playbackOwner != 'browser' && !global.lx.player_status.isKtv) return
-  if (recording) void request('recordStop').catch(() => {})
+  if (recording) setRecording(false)
   if (!nowPlaying) return
   archiveNowPlaying('ended')
   void dispatchNext()
@@ -949,6 +1133,7 @@ export const control = (action: string, value?: unknown): { ok: boolean, message
       }
       if (isBrowser) {
         browserState.status = 'playing'
+        browserProgressAt = Date.now()
         if (hostPendingStop) sendControl('play')
         stateRevision++
         scheduleUpdate()
@@ -969,7 +1154,9 @@ export const control = (action: string, value?: unknown): { ok: boolean, message
       break
     case 'pause':
       if (isBrowser) {
+        browserState.progress = getBrowserLiveProgress()
         browserState.status = 'paused'
+        browserProgressAt = Date.now()
         if (hostPendingStop) sendControl('pause')
         stateRevision++
         scheduleUpdate()
@@ -982,6 +1169,7 @@ export const control = (action: string, value?: unknown): { ok: boolean, message
       const now = Date.now()
       if (now - lastNextAt < NEXT_COOLDOWN) return { ok: false, message: '操作太快啦，稍等一下' }
       lastNextAt = now
+      if (recording) setRecording(false)
       archiveNowPlaying('skipped')
       void dispatchNext()
       break
@@ -995,6 +1183,7 @@ export const control = (action: string, value?: unknown): { ok: boolean, message
       if (isBrowser) {
         browserState.progress = 0
         browserState.status = 'playing'
+        browserProgressAt = Date.now()
         if (hostPendingStop) {
           sendControl('seek', 0)
           sendControl('play')
@@ -1014,6 +1203,7 @@ export const control = (action: string, value?: unknown): { ok: boolean, message
       if (duration && progress > duration) return { ok: false, message: '进度超出范围' }
       if (isBrowser) {
         browserState.progress = progress
+        browserProgressAt = Date.now()
         if (hostPendingStop) sendControl('seek', progress)
         stateRevision++
         scheduleUpdate()
@@ -1117,13 +1307,29 @@ export const control = (action: string, value?: unknown): { ok: boolean, message
     }
     // 发声方切换：desktop 桌面播放器 / browser 浏览器 <audio>
     case 'playbackOwner': {
+      // 用户手动切换发声渠道：取消录音期间的临时主机接管与静音
+      recordingTempHost = false
+      recordingRestoreClientId = ''
+      unmuteRecordingOutput()
       const result = setPlaybackOwner(value as LX.Ktv.PlaybackOwner)
       if (!result.ok) return result
       break
     }
-    // 录音开关：仅桌面发声模式可用，一首一文件
+    // 录音开关：仅桌面发声模式可用，一首一文件；value 可为 boolean 或 { start, source, clientId }
     case 'recording': {
-      const result = setRecording(!!value)
+      let start = false
+      let options: { source?: string, clientId?: string } | undefined
+      if (value && typeof value == 'object') {
+        const data = value as { start?: unknown, source?: unknown, clientId?: unknown }
+        start = data.start === true || data.start === 'true'
+        options = {
+          source: typeof data.source == 'string' ? data.source : undefined,
+          clientId: typeof data.clientId == 'string' ? data.clientId : undefined,
+        }
+      } else {
+        start = value === true || value === 'true'
+      }
+      const result = setRecording(start, options)
       if (!result.ok) return result
       break
     }
@@ -1143,10 +1349,13 @@ export const handlePlayerStatus = (patch: Partial<LX.Player.Status>) => {
     const host = global.lx.player_status
     browserState = {
       status: host.status == 'playing' ? 'playing' : host.status == 'paused' ? 'paused' : 'stoped',
-      progress: host.progress || 0,
+      progress: getHostLiveProgress(),
       duration: host.duration || browserState.duration,
     }
+    browserProgressAt = Date.now()
   }
+  // 进度/状态/时长/归属变化时记录采样时刻，供实时进度时钟外推
+  if (keys.some(key => key != 'volume' && key != 'mute' && key in patch)) hostSyncAt = Date.now()
   // 版本号用于手机端区分「旧状态回包」和「本次操作已生效」
   stateRevision++
   scheduleUpdate()
@@ -1175,6 +1384,7 @@ export const reportBrowserProgress = (input: {
   if (input?.status == 'playing' || input?.status == 'paused' || input?.status == 'stoped') {
     browserState.status = input.status as 'playing' | 'paused' | 'stoped'
   }
+  browserProgressAt = Date.now()
   // 大屏真正开声后，完成与主机的声音交接：暂停主机但保留其音频资源，方便随时切回
   if (hostPendingStop && browserState.status == 'playing') {
     hostPendingStop = false
@@ -1194,6 +1404,10 @@ export const reportBrowserProgress = (input: {
 
 export const resetSession = () => {
   if (recording) void request('recordStop').catch(() => {})
+  if (recordingTempHost && global.lx.player_status.status == 'playing') sendControl('pause')
+  recordingTempHost = false
+  recordingRestoreClientId = ''
+  unmuteRecordingOutput()
   queue = []
   nowPlaying = null
   history = []
@@ -1215,11 +1429,13 @@ export const resetSession = () => {
   browserClientId = ''
   playUrl = ''
   browserState = { status: 'stoped', progress: 0, duration: 0 }
+  browserProgressAt = Date.now()
+  hostSyncAt = Date.now()
   nowPlayingCover = { queueId: '', url: '' }
   hostLoadedMusicId = ''
   hostSuspended = false
   hostPendingStop = false
-  recording = false
+  clearRecordingState()
   stems = {}
   lastStemReadyJson = ''
   lastScore = null

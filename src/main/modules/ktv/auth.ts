@@ -17,10 +17,12 @@ const tokens = new Map<string, TokenInfo>()
 const requestIps = new Map<string, { count: number, resetAt: number }>()
 
 const randomHex = () => randomBytes(16).toString('hex')
+// 扫码票据用最短的 6 位字符，缩短二维码/地址长度
+const randomTicket = () => randomBytes(4).toString('base64url')
 
 export const initAuth = () => {
   sessionId = randomHex()
-  ticket = randomHex()
+  ticket = randomTicket()
   ticketExpireAt = Date.now() + TICKET_TTL
   tokens.clear()
   requestIps.clear()
@@ -29,7 +31,7 @@ export const initAuth = () => {
 
 export const refreshTicket = () => {
   if (Date.now() < ticketExpireAt - 1000) return
-  ticket = randomHex()
+  ticket = randomTicket()
   ticketExpireAt = Date.now() + TICKET_TTL
 }
 

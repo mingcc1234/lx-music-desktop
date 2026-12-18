@@ -655,7 +655,7 @@ export const renderCertInstallPage = (input: {
 
   <div class="card">
     <h2>iPhone / iPad（Safari）</h2>
-    <a class="btn" href="/ktv/ca.mobileconfig">下载配置描述文件</a>
+    <a class="btn" href="/m">下载配置描述文件</a>
     <ol>
       <li>点击上方按钮下载描述文件，弹出提示时选择「允许」</li>
       <li>打开「设置」→「通用」→「VPN 与设备管理」，安装「LX Music KTV CA」</li>
@@ -665,7 +665,7 @@ export const renderCertInstallPage = (input: {
 
   <div class="card">
     <h2>Android</h2>
-    <a class="btn" href="/ktv/ca.crt">下载 CA 证书</a>
+    <a class="btn" href="/a">下载 CA 证书</a>
     <ol>
       <li>点击上方按钮下载证书文件</li>
       <li>在系统设置中搜索「证书」→「安装 CA 证书」（部分机型在「安全」→「加密与凭据」中）</li>

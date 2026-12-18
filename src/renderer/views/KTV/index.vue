@@ -30,7 +30,7 @@
           <p :class="$style.cardTitle">手机扫码或输入地址点歌（HTTPS）</p>
           <img :class="$style.qr" :src="ktv.status.qr" alt="KTV QR" />
           <p :class="$style.url">{{ ktv.status.fixedUrl }}</p>
-          <p :class="$style.tip">同一网络下（局域网或公网），手机浏览器打开上方地址就能进入；建议收藏，以后不用再扫码。<span v-show="ktv.status.certMode === 'selfsigned'">首次使用手机当麦克风前，请先扫描下方二维码安装并信任本地证书。</span><span v-show="ktv.status.certMode !== 'selfsigned'">公网访问请确认域名与证书一致。</span></p>
+          <p :class="$style.tip">同一网络下（局域网或公网），手机浏览器打开上方地址就能进入；建议收藏，以后不用再扫码。<span v-show="ktv.status.certMode === 'selfsigned'">首次使用手机麦克风录音前，请先扫描下方二维码安装并信任本地证书。</span><span v-show="ktv.status.certMode !== 'selfsigned'">公网访问请确认域名与证书一致。</span></p>
           <div :class="$style.screenActions">
             <base-btn min @click="copyFixedUrl">复制点歌地址</base-btn>
           </div>
@@ -38,7 +38,7 @@
         </div>
 
         <div :class="$style.card">
-          <p :class="$style.cardTitle">{{ ktv.status.certMode === 'acme' ? "手机当话筒 · Let's Encrypt 证书" : ktv.status.certMode === 'custom' ? '手机当话筒 · 自定义 HTTPS 证书' : '手机当话筒 · 安装证书' }}</p>
+          <p :class="$style.cardTitle">{{ ktv.status.certMode === 'acme' ? "手机录音 · Let's Encrypt 证书" : ktv.status.certMode === 'custom' ? '手机录音 · 自定义 HTTPS 证书' : '手机录音 · 安装证书' }}</p>
           <p v-if="ktv.status.certMode === 'acme' && ktv.acmeProgress.status === 'running'" :class="$style.tip">正在申请/续期 Let's Encrypt 证书（{{ ktv.acmeProgress.percent }}%）：{{ ktv.acmeProgress.message }}</p>
           <div v-show="ktv.status.certMode !== 'selfsigned'">
             <p :class="$style.tip">{{ ktv.status.certMode === 'acme' ? "当前使用 Let's Encrypt 自动申请的证书，手机无需安装本地 CA；请通过 https:// 开头且与证书域名一致的公网地址访问。" : '当前使用自定义证书，手机无需安装本地 CA；请通过 https:// 开头且与证书域名一致的公网地址访问（需完成端口映射或反向代理）。' }}</p>
@@ -110,7 +110,29 @@
             <p :class="$style.shortcutTip">快捷键：空格 播放/暂停 · ← 重唱 · → 切歌 · V 切换声态</p>
           </template>
           <p v-else :class="$style.tip">队列空闲，用手机或下方搜索点一首歌吧</p>
-          <p v-show="phoneMicText" :class="$style.by">手机话筒：{{ phoneMicText }}</p>
+        </div>
+
+        <div :class="$style.card">
+          <div :class="$style.cardHead">
+            <p :class="$style.cardTitle">电脑麦克风</p>
+            <span :class="$style.channelState">现场演唱使用</span>
+          </div>
+          <div :class="$style.micRow">
+            <span :class="$style.deviceLabel">人声音量</span>
+            <input
+              :class="$style.micRange"
+              type="range"
+              min="0"
+              max="100"
+              step="1"
+              :value="globalMicVolumePercent"
+              aria-label="人声音量"
+              @input="handleGlobalMicVolumeInput"
+              @change="commitGlobalMicVolume"
+            />
+            <span :class="$style.micValue">{{ globalMicVolumePercent }}%</span>
+          </div>
+          <p :class="$style.tip">现场演唱使用电脑麦克风，可在这里调节人声音量；手机麦克风仅用于录音，可在手机「录音」页选择录音来源。</p>
         </div>
 
         <div :class="$style.card">
@@ -187,6 +209,54 @@
 
         <div :class="$style.card">
           <div :class="$style.cardHead">
+            <p :class="$style.cardTitle">录音文件（{{ recordings.length }}）</p>
+            <div :class="$style.cacheActions">
+              <base-btn min outline @click="refreshRecordings(false)">刷新</base-btn>
+              <base-btn min outline @click="openRecordingsFolder">打开录音文件夹</base-btn>
+            </div>
+          </div>
+          <div :class="$style.cacheStats">
+            <span>共 {{ recordings.length }} 首</span>
+            <span>占用 {{ formatBytes(recordingsUsedBytes) }} / 上限 {{ formatBytes(recordingsMaxBytes) }}</span>
+          </div>
+          <p v-if="recordingsDir" :class="$style.cachePath" :title="recordingsDir">{{ recordingsDir }}</p>
+          <p :class="$style.tip">录音的人声轨与伴奏轨统一保存在上面的录音文件夹中，最多保留最近 500MB，超出后自动淘汰最早的录音；可直接在下方播放、拖动进度、切换「加伴奏」或删除。</p>
+          <p v-if="recordingsTip" :class="$style.copyTip">{{ recordingsTip }}</p>
+          <p v-if="!recordings.length" :class="$style.tip">还没有录音</p>
+          <ul v-else :class="[$style.queue, $style.recordingList]">
+            <li v-for="item in recordings" :key="item.id" :class="$style.recordingItem">
+              <div :class="$style.recordingRow">
+                <span :class="$style.queueName">
+                  {{ item.musicInfo?.name || '未知歌曲' }}
+                  <span :class="$style.queueSinger"> - {{ item.musicInfo?.singer || '未知歌手' }}</span>
+                </span>
+                <span :class="$style.recordingMeta">{{ formatTime(item.duration) }} · {{ formatBytes(item.size) }} · {{ formatRecordDate(item.createdAt) }}</span>
+                <span :class="$style.queueActions">
+                  <base-btn min :outline="!(recordingPlay.id === item.id && recordingPlay.mode === 'voice' && recordingPlay.playing)" @click="playRecording(item, false)">回放</base-btn>
+                  <base-btn v-if="item.accompanimentUrl" min :outline="!(recordingPlay.id === item.id && recordingPlay.mode === 'accompaniment' && recordingPlay.playing)" @click="playRecording(item, true)">加伴奏</base-btn>
+                  <base-btn min outline @click="removeRecording(item)">删除</base-btn>
+                </span>
+              </div>
+              <div v-if="recordingPlay.id === item.id" :class="$style.recordingPlayer">
+                <span :class="$style.recordingTime">{{ formatTime(recordingPlay.currentTime) }}</span>
+                <input
+                  :class="$style.recordingRange"
+                  type="range"
+                  min="0"
+                  :max="recordingPlay.duration || item.duration || 0"
+                  step="0.1"
+                  :value="recordingPlay.currentTime"
+                  aria-label="录音播放进度"
+                  @input="handleRecordingSeek"
+                />
+                <span :class="$style.recordingTime">{{ formatTime(recordingPlay.duration || item.duration || 0) }}</span>
+              </div>
+            </li>
+          </ul>
+        </div>
+
+        <div :class="$style.card">
+          <div :class="$style.cardHead">
             <p :class="$style.cardTitle">发声渠道</p>
             <span :class="$style.channelState">{{ playbackOwner === 'browser' ? '仅大屏浏览器播放' : playbackOwner === 'both' ? '电脑 + 大屏同时播放' : '电脑播放' }}</span>
           </div>
@@ -199,9 +269,9 @@
             <span :class="$style.deviceLabel">电脑输出设备</span>
             <base-selection v-model="mediaDeviceId" :class="$style.deviceSelect" :list="mediaDevices" item-key="deviceId" item-name="label" @change="handleMediaDeviceChange" />
           </div>
-          <p v-if="playbackOwner === 'browser'" :class="$style.channelTip">仅电视/大屏浏览器发声，手机不发声。大屏浏览器若限制自动播放，大屏页会弹框提示，点击即可出声；输出设备可在设置或大屏页右上角选择。</p>
-          <p v-else-if="playbackOwner === 'both'" :class="$style.channelTip">电脑与大屏浏览器同时发声，两路各自解码同一首歌，延迟最低；手机不发声。大屏浏览器若限制自动播放，大屏页会弹框提示，点击即可出声。</p>
-          <p v-else :class="$style.channelTip">电脑发声由本程序通过电脑输出设备播放，大屏浏览器与手机不发声。</p>
+          <p v-if="playbackOwner === 'browser'" :class="$style.channelTip">仅电视/大屏浏览器发声，手机默认不发声（可在手机遥控面板按需单独开启本机播放歌曲）。大屏浏览器若限制自动播放，大屏页会弹框提示，点击即可出声；输出设备可在设置或大屏页右上角选择。</p>
+          <p v-else-if="playbackOwner === 'both'" :class="$style.channelTip">电脑与大屏浏览器同时发声，两路各自解码同一首歌，延迟最低；手机默认不发声，可在手机遥控面板单独开启本机播放歌曲。大屏浏览器若限制自动播放，大屏页会弹框提示，点击即可出声。</p>
+          <p v-else :class="$style.channelTip">电脑发声由本程序通过电脑输出设备播放，大屏浏览器与手机默认不发声；手机可在遥控面板单独开启本机播放歌曲。</p>
           <p v-if="channelTip" :class="$style.copyTip">{{ channelTip }}</p>
         </div>
 
@@ -272,7 +342,7 @@
 </template>
 
 <script>
-import { computed, ref, watch, onMounted, onBeforeUnmount } from '@common/utils/vueTools'
+import { computed, ref, reactive, watch, onMounted, onBeforeUnmount } from '@common/utils/vueTools'
 import { appSetting, updateSetting } from '@renderer/store/setting'
 import { ktv } from '@renderer/store/ktv'
 import { ktvStems, ktvIdleStem, prepareKtvStems, checkStemReady, resetKtvStemCacheState } from '@renderer/core/ktv/stems'
@@ -297,7 +367,19 @@ export default {
       mute: false,
     })
     const nowPlaying = computed(() => ktv.session?.nowPlaying ?? null)
-    const phoneMicText = computed(() => (ktv.phoneMics ?? []).map(item => item.nickname).filter(Boolean).join('、'))
+    const globalMicVolumePercent = ref(Math.round(Math.min(1, Math.max(0, ktv.session?.micVolume ?? 1)) * 100))
+    watch(() => ktv.session?.micVolume, (value) => {
+      if (typeof value !== 'number') return
+      globalMicVolumePercent.value = Math.round(Math.min(1, Math.max(0, value)) * 100)
+    })
+    const handleGlobalMicVolumeInput = (event) => {
+      globalMicVolumePercent.value = Math.min(100, Math.max(0, Math.round(Number(event.target.value) || 0)))
+    }
+    const commitGlobalMicVolume = (event) => {
+      const value = Math.min(100, Math.max(0, Math.round(Number(event.target?.value ?? globalMicVolumePercent.value) || 0)))
+      globalMicVolumePercent.value = value
+      void sendKtvAction('control', { action: 'micVolume', value: value / 100 }).catch(() => {})
+    }
     const queue = computed(() => ktv.session?.queue ?? [])
     const history = computed(() => ktv.session?.history ?? [])
     const nextSong = computed(() => queue.value[0] ?? null)
@@ -827,6 +909,179 @@ export default {
       const date = new Date(time)
       return Number.isNaN(date.getTime()) ? '-' : date.toLocaleDateString()
     }
+    const formatRecordDate = (time) => {
+      if (!time) return '-'
+      const date = new Date(time)
+      return Number.isNaN(date.getTime()) ? '-' : date.toLocaleString('zh-CN', { hour12: false })
+    }
+    // 录音文件管理：列表、播放（支持拖动进度与叠加伴奏）、打开文件夹、删除
+    const recordings = ref([])
+    const recordingsDir = ref('')
+    const recordingsUsedBytes = ref(0)
+    const recordingsMaxBytes = ref(0)
+    const recordingsTip = ref('')
+    let recordingsTipTimer = null
+    const recordingPlay = reactive({ id: '', mode: '', playing: false, currentTime: 0, duration: 0 })
+    let recVoiceAudio = null
+    let recAccompAudio = null
+    const showRecordingsTip = (text) => {
+      recordingsTip.value = text || ''
+      if (recordingsTipTimer) clearTimeout(recordingsTipTimer)
+      recordingsTipTimer = setTimeout(() => {
+        recordingsTip.value = ''
+      }, 3000)
+    }
+    const syncRecordingProgress = () => {
+      if (!recVoiceAudio || !recordingPlay.id) return
+      recordingPlay.currentTime = recVoiceAudio.currentTime || 0
+      const dur = recVoiceAudio.duration
+      if (Number.isFinite(dur) && dur > 0) recordingPlay.duration = dur
+    }
+    const ensureRecordingAudios = () => {
+      if (!recVoiceAudio) {
+        recVoiceAudio = new Audio()
+        recVoiceAudio.preload = 'auto'
+        recVoiceAudio.addEventListener('loadedmetadata', syncRecordingProgress)
+        recVoiceAudio.addEventListener('durationchange', syncRecordingProgress)
+        recVoiceAudio.addEventListener('timeupdate', syncRecordingProgress)
+        recVoiceAudio.addEventListener('ended', () => {
+          if (recordingPlay.id) stopRecordingPlayer()
+        })
+        recVoiceAudio.addEventListener('error', () => {
+          if (!recordingPlay.id) return
+          stopRecordingPlayer()
+          showRecordingsTip('录音播放失败')
+        })
+      }
+      if (!recAccompAudio) {
+        recAccompAudio = new Audio()
+        recAccompAudio.preload = 'auto'
+      }
+    }
+    const stopRecordingPlayer = () => {
+      if (recVoiceAudio) recVoiceAudio.pause()
+      if (recAccompAudio) recAccompAudio.pause()
+      recordingPlay.id = ''
+      recordingPlay.mode = ''
+      recordingPlay.playing = false
+      recordingPlay.currentTime = 0
+    }
+    const playRecording = async(item, withAccompaniment) => {
+      if (!item?.localUrl) {
+        showRecordingsTip('录音地址不可用，请确认 K歌 服务已启动')
+        return
+      }
+      const mode = withAccompaniment && item.localAccompanimentUrl ? 'accompaniment' : 'voice'
+      const same = recordingPlay.id === item.id && recordingPlay.mode === mode
+      if (same && recordingPlay.playing) {
+        stopRecordingPlayer()
+        return
+      }
+      ensureRecordingAudios()
+      if (same && recVoiceAudio.src) {
+        try {
+          await recVoiceAudio.play()
+          if (recordingPlay.id !== item.id || recordingPlay.mode !== mode) return
+          recordingPlay.playing = true
+          if (mode === 'accompaniment' && recAccompAudio.src) {
+            try { recAccompAudio.currentTime = recVoiceAudio.currentTime } catch {}
+            recAccompAudio.play().catch(() => {})
+          }
+        } catch {
+          stopRecordingPlayer()
+          showRecordingsTip('录音播放失败')
+        }
+        return
+      }
+      stopRecordingPlayer()
+      recordingPlay.id = item.id
+      recordingPlay.mode = mode
+      recordingPlay.currentTime = 0
+      recordingPlay.duration = Number(item.duration) || 0
+      recVoiceAudio.src = item.localUrl
+      const useAccomp = mode === 'accompaniment' && !!item.localAccompanimentUrl
+      if (useAccomp) {
+        recAccompAudio.src = item.localAccompanimentUrl
+        recAccompAudio.currentTime = 0
+      } else {
+        recAccompAudio.pause()
+        recAccompAudio.removeAttribute('src')
+      }
+      try {
+        const playPromise = recVoiceAudio.play()
+        if (useAccomp) recAccompAudio.play().catch(() => {})
+        await playPromise
+        if (recordingPlay.id !== item.id || recordingPlay.mode !== mode) return
+        recordingPlay.playing = true
+        if (useAccomp) {
+          try {
+            if (Math.abs(recAccompAudio.currentTime - recVoiceAudio.currentTime) > 0.25) {
+              recAccompAudio.currentTime = recVoiceAudio.currentTime
+            }
+          } catch {}
+        }
+      } catch {
+        stopRecordingPlayer()
+        showRecordingsTip('录音播放失败')
+      }
+    }
+    const handleRecordingSeek = (event) => {
+      const value = Math.max(0, Number(event.target?.value) || 0)
+      if (recVoiceAudio) {
+        try { recVoiceAudio.currentTime = value } catch {}
+      }
+      if (recAccompAudio && recordingPlay.mode === 'accompaniment' && recAccompAudio.src) {
+        try { recAccompAudio.currentTime = value } catch {}
+      }
+      recordingPlay.currentTime = value
+    }
+    const refreshRecordings = async(silent = true) => {
+      try {
+        const data = await sendKtvAction('recordingsManage')
+        recordsRefreshApply(data)
+      } catch (err) {
+        if (!silent) showRecordingsTip(err?.message || '读取录音列表失败')
+      }
+    }
+    const recordsRefreshApply = (data) => {
+      recordings.value = data?.list ?? []
+      recordingsDir.value = data?.dir ?? ''
+      recordingsUsedBytes.value = Number(data?.usedBytes) || 0
+      recordingsMaxBytes.value = Number(data?.maxBytes) || 0
+      if (recordingPlay.id && !recordings.value.some(item => item.id === recordingPlay.id)) {
+        stopRecordingPlayer()
+      }
+    }
+    const openRecordingsFolder = async() => {
+      try {
+        const result = await sendKtvAction('recordingsOpenDir')
+        if (result && result.ok === false) showRecordingsTip(result.message || '打开录音文件夹失败')
+      } catch (err) {
+        showRecordingsTip(err?.message || '打开录音文件夹失败')
+      }
+    }
+    const removeRecording = async(item) => {
+      if (!item?.id) return
+      if (!window.confirm(`确定删除《${item.musicInfo?.name || '未知歌曲'}》的录音吗？删掉后无法恢复。`)) return
+      if (recordingPlay.id === item.id) stopRecordingPlayer()
+      try {
+        const result = await sendKtvAction('recordingRemove', { id: item.id })
+        if (result && result.ok === false) {
+          showRecordingsTip(result.message || '删除录音失败')
+          return
+        }
+        showRecordingsTip(result?.message || '已删除')
+        await refreshRecordings(true)
+      } catch (err) {
+        showRecordingsTip(err?.message || '删除录音失败')
+      }
+    }
+    watch(() => ktv.session?.recording, (val, old) => {
+      if (old === true && val === false) void refreshRecordings(true)
+    })
+    watch(() => ktv.status?.status, (val, old) => {
+      if (val && !old) void refreshRecordings(true)
+    })
     const statusText = (status) => {
       switch (status) {
         case 'ok': return '正常'
@@ -851,6 +1106,7 @@ export default {
       }, 2000)
       void refreshCachedSongs()
       void refreshCacheInfo()
+      void refreshRecordings(true)
       refreshTimer = setInterval(refreshStatus, 60000)
       window.addEventListener('keydown', handleKeydown)
     })
@@ -860,6 +1116,10 @@ export default {
       if (copyTipTimer) clearTimeout(copyTipTimer)
       if (songTipTimer) clearTimeout(songTipTimer)
       if (cacheTipTimer) clearTimeout(cacheTipTimer)
+      if (recordingsTipTimer) clearTimeout(recordingsTipTimer)
+      stopRecordingPlayer()
+      if (recVoiceAudio) recVoiceAudio.src = ''
+      if (recAccompAudio) recAccompAudio.src = ''
       window.removeEventListener('keydown', handleKeydown)
       navigator.mediaDevices?.removeEventListener('devicechange', loadMediaDevices)
     })
@@ -869,7 +1129,9 @@ export default {
       ktv,
       state,
       nowPlaying,
-      phoneMicText,
+      globalMicVolumePercent,
+      handleGlobalMicVolumeInput,
+      commitGlobalMicVolume,
       queue,
       history,
       nextSong,
@@ -887,6 +1149,18 @@ export default {
       cacheMaxInput,
       cacheTip,
       formatBytes,
+      recordings,
+      recordingsDir,
+      recordingsUsedBytes,
+      recordingsMaxBytes,
+      recordingsTip,
+      recordingPlay,
+      formatRecordDate,
+      refreshRecordings,
+      openRecordingsFolder,
+      playRecording,
+      handleRecordingSeek,
+      removeRecording,
       openCacheFolder,
       handleCacheMaxInput,
       clearCache,
@@ -1246,6 +1520,45 @@ export default {
   max-height: 260px;
   margin-top: 8px;
 }
+.recordingList {
+  max-height: 320px;
+  margin-top: 8px;
+  overflow-y: auto;
+}
+.recordingItem {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background-color: var(--color-primary-light-400-alpha-700);
+}
+.recordingRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.recordingMeta {
+  flex: none;
+  font-size: 12px;
+  opacity: .65;
+  white-space: nowrap;
+}
+.recordingPlayer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.recordingTime {
+  flex: none;
+  min-width: 38px;
+  font-size: 12px;
+  opacity: .75;
+}
+.recordingRange {
+  flex: 1;
+  min-width: 0;
+}
 .cacheActions {
   display: flex;
   flex-wrap: wrap;
@@ -1355,6 +1668,37 @@ export default {
   align-items: center;
   gap: 10px;
   margin-top: 10px;
+}
+.micList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+.micRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.micName {
+  flex: none;
+  width: 110px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 13px;
+}
+.micRange {
+  flex: auto;
+  min-width: 0;
+  accent-color: var(--color-primary);
+}
+.micValue {
+  flex: none;
+  width: 44px;
+  text-align: right;
+  font-size: 12px;
+  opacity: .75;
 }
 .deviceLabel {
   flex: none;

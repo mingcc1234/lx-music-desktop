@@ -82,6 +82,8 @@ const VOCAL_FADE = 0.12
 // K歌伴奏音量（独立于全局 player.volume）与麦克风混音
 let ktvMusicGain: GainNode
 let ktvMusicVolume = 1
+// 仅大屏发声时录音：临时静音电脑最终输出，仅保留内部录音分支，避免电脑同时出声
+let ktvOutputMuted = false
 let ktvMicMix: GainNode
 // 麦克风输入链：getUserMedia -> micHPF -> micGain -> 混入点 B
 let micStream: MediaStream | null = null
@@ -93,11 +95,6 @@ let micRequestSeq = 0
 let micVolume = 1
 let micMuted = false
 const MIC_FADE = 0.08
-
-// 手机麦克风：每部手机一个 AudioWorkletNode，输出注入同一条麦克风处理链
-const remoteMicNodes = new Map<string, AudioWorkletNode>()
-let phoneMicWorkletReady = false
-let phoneMicWorkletLoading: Promise<boolean> | null = null
 
 // K歌混响/EQ 预设（仅作用于麦克风支路，不影响伴奏）
 export type KtvReverbPreset = 'off' | 'bright' | 'warm' | 'hall'
@@ -214,6 +211,7 @@ const initAdvancedAudioFeatures = () => {
   convolverDynamicsCompressor.connect(panner)
   panner.connect(gainNode)
   gainNode.connect(audioContext.destination)
+  if (ktvOutputMuted) gainNode.gain.value = 0
 
   // WebAudio 启用前已选过输出设备时，把当前设备同步到 AudioContext
   if (outputDeviceId && outputDeviceId != 'default' && hasAudioContextSinkSupport()) {
@@ -728,7 +726,7 @@ const applyMicReverb = () => {
   })
 }
 
-// 本地麦克风来源（getUserMedia）与手机麦克风共用后面的处理链
+// 本地麦克风来源（getUserMedia）
 const stopLocalMicSource = () => {
   // 让仍在等待 getUserMedia 的旧请求失效
   micRequestSeq++
@@ -741,7 +739,6 @@ const stopLocalMicSource = () => {
 }
 
 const destroyMicChain = () => {
-  stopAllPhoneMics()
   detachPitchDetect()
   stopLocalMicSource()
   if (micHPFNode) {
@@ -780,7 +777,7 @@ const applyMicGain = () => {
   micGainNode.gain.linearRampToValueAtTime(target, now + MIC_FADE)
 }
 
-// 确保麦克风处理链（高通 -> 音量 -> 干路音色 / 混响 -> 混入点 B）存在；本地/手机麦克风都接到 micHPF 之前
+// 确保麦克风处理链（高通 -> 音量 -> 干路音色 / 混响 -> 混入点 B）存在
 const ensureMicChain = (): boolean => {
   try {
     initAdvancedAudioFeatures()
@@ -865,86 +862,6 @@ export const startMic = async(deviceId?: string): Promise<boolean> => {
   return true
 }
 
-// 仅停止电脑麦克风来源，保留处理链（手机麦克风接管时使用）
-export const stopLocalMic = () => {
-  stopLocalMicSource()
-}
-
-const loadPhoneMicWorklet = async(audioCtx: AudioContext): Promise<boolean> => {
-  if (phoneMicWorkletReady) return true
-  if (phoneMicWorkletLoading) return await phoneMicWorkletLoading
-  phoneMicWorkletLoading = audioCtx.audioWorklet.addModule(new URL(
-    /* webpackChunkName: 'ktv_phone_mic.audioWorklet' */
-    './ktv/phone-mic-processor.js',
-    import.meta.url,
-  )).then(() => {
-    phoneMicWorkletReady = true
-    return true
-  }).catch((err) => {
-    console.error('Load phone mic worklet failed:', err)
-    return false
-  }).finally(() => {
-    phoneMicWorkletLoading = null
-  })
-  return await phoneMicWorkletLoading
-}
-
-// 演唱开始时提前加载手机麦 Worklet，减少手机接入的第一帧延迟
-export const preloadPhoneMicWorklet = () => {
-  if (!ensureMicChain() || !audioContext || phoneMicWorkletReady) return
-  void loadPhoneMicWorklet(audioContext)
-}
-
-// 启动一部手机麦克风：创建 Worklet 节点并接到麦克风链输入端
-export const startPhoneMic = async(clientId: string): Promise<boolean> => {
-  if (!clientId) return false
-  if (remoteMicNodes.has(clientId)) return true
-  if (!ensureMicChain() || !audioContext || !micHPFNode) return false
-  const loaded = await loadPhoneMicWorklet(audioContext)
-  if (!loaded || !audioContext || !micHPFNode) return false
-  if (remoteMicNodes.has(clientId)) return true
-  const node = new AudioWorkletNode(audioContext, 'phone-mic-processor', {
-    numberOfInputs: 0,
-    numberOfOutputs: 1,
-    outputChannelCount: [1],
-  })
-  node.connect(micHPFNode)
-  remoteMicNodes.set(clientId, node)
-  applyMicGain()
-  if (ktvPitchEnabled) attachPitchDetect()
-  return true
-}
-
-export const stopPhoneMic = (clientId: string) => {
-  const node = remoteMicNodes.get(clientId)
-  if (!node) return
-  remoteMicNodes.delete(clientId)
-  try {
-    node.disconnect()
-  } catch {}
-}
-
-export const stopAllPhoneMics = () => {
-  for (const clientId of [...remoteMicNodes.keys()]) stopPhoneMic(clientId)
-}
-
-// 主进程转发的手机 PCM 帧推给对应 Worklet（拷贝成对齐缓冲后以 Transferable 方式传递）
-export const pushPhoneMicAudio = (clientId: string, sampleRate: number, pcm: ArrayBuffer | Uint8Array): boolean => {
-  const node = remoteMicNodes.get(clientId)
-  if (!node) return false
-  const source = pcm instanceof Uint8Array ? pcm : new Uint8Array(pcm)
-  const byteLength = source.byteLength - (source.byteLength % 2)
-  if (!byteLength) return false
-  const copy = new Uint8Array(byteLength)
-  copy.set(byteLength === source.byteLength ? source : source.subarray(0, byteLength))
-  try {
-    node.port.postMessage({ type: 'audio', sampleRate, samples: copy.buffer }, [copy.buffer])
-    return true
-  } catch {
-    return false
-  }
-}
-
 export const setMicDeviceId = (deviceId: string) => {
   if (deviceId == micDeviceId) return
   if (!micStream) {
@@ -999,7 +916,7 @@ export const setKtvReverb = (preset: KtvReverbPreset) => {
   applyMicReverb()
 }
 
-// 退出 K歌：关闭本地/手机麦克风并把伴奏音量/混响还原
+// 退出 K歌：关闭本地麦克风并把伴奏音量/混响还原
 export const stopMic = () => {
   destroyMicChain()
   micMuted = false
@@ -1218,89 +1135,196 @@ export const getErrorCode = () => {
   return audio?.error?.code
 }
 
-/* ---------- K歌：录音（MediaRecorder 接管最终混音输出） ---------- */
+/* ---------- K歌：录音（人声轨 + 伴奏轨双路 MediaRecorder，回放可选仅人声或叠加伴奏） ---------- */
 
-let ktvRecordDest: MediaStreamAudioDestinationNode | null = null
-let ktvRecorder: MediaRecorder | null = null
-let ktvRecordChunks: Blob[] = []
-let ktvRecordStartedAt = 0
-let ktvRecordMime = 'audio/webm'
-let ktvRecordResolve: ((result: { buffer: ArrayBuffer, duration: number } | null) => void) | null = null
+export type KtvRecordingSource = 'desktop' | 'phone'
+
+interface KtvRecorderHandle {
+  start: () => void
+  stop: () => Promise<Blob>
+}
+
+const createKtvRecorder = (stream: MediaStream, mime: string): KtvRecorderHandle => {
+  const chunks: Blob[] = []
+  const recorder = new MediaRecorder(stream, { mimeType: mime, audioBitsPerSecond: 128000 })
+  recorder.addEventListener('dataavailable', (event) => {
+    if (event.data?.size) chunks.push(event.data)
+  })
+  let stopPromise: Promise<Blob> | null = null
+  return {
+    start() {
+      if (recorder.state === 'inactive') recorder.start(1000)
+    },
+    async stop() {
+      if (stopPromise) return await stopPromise
+      stopPromise = new Promise<Blob>((resolve) => {
+        const finish = () => {
+          resolve(new Blob(chunks, { type: mime }))
+        }
+        if (recorder.state === 'inactive') {
+          finish()
+          return
+        }
+        recorder.addEventListener('stop', finish, { once: true })
+        try {
+          recorder.stop()
+        } catch {
+          finish()
+        }
+      })
+      return await stopPromise
+    },
+  }
+}
+
+interface KtvRecordingSession {
+  source: KtvRecordingSource
+  voice: KtvRecorderHandle | null
+  accompaniment: KtvRecorderHandle | null
+  timer: number | null
+  startedAt: number
+}
+
+let ktvRecVoiceDest: MediaStreamAudioDestinationNode | null = null
+let ktvRecAccompDest: MediaStreamAudioDestinationNode | null = null
+// 记录已接入人声录音目的地的话筒音色节点，麦克风链重建后需要重新接入
+let ktvRecVoiceSource: BiquadFilterNode | null = null
+let ktvRecording: KtvRecordingSession | null = null
+let ktvRecordingMime = 'audio/webm'
 // 上一首录音尚在收尾时，把新一首的开录请求挂起，避免丢录
 let ktvRecordWaiters: Array<() => void> = []
 let ktvRecordStartQueued = false
 
-export const startKtvRecording = (): boolean => {
-  initAdvancedAudioFeatures()
-  if (ktvRecorder) {
+export interface KtvRecordingResult {
+  voiceBuffer?: ArrayBuffer
+  accompanimentBuffer?: ArrayBuffer
+  duration: number
+}
+
+const blobToBuffer = async(blob: Blob | null): Promise<ArrayBuffer | null> => {
+  if (!blob?.size) return null
+  try {
+    return await blob.arrayBuffer()
+  } catch {
+    return null
+  }
+}
+
+// 录音分支：伴奏轨取自 ktvMusicGain（不含麦克风），人声轨取自已处理的话筒干路 micToneNode
+const ensureKtvRecordDestinations = (source: KtvRecordingSource): boolean => {
+  if (!audioContext || !ktvMusicGain) return false
+  if (!ktvRecAccompDest) {
+    ktvRecAccompDest = audioContext.createMediaStreamDestination()
+    ktvMusicGain.connect(ktvRecAccompDest)
+  }
+  if (source === 'desktop') {
+    if (!ensureMicChain() || !micToneNode) return false
+    if (!ktvRecVoiceDest) ktvRecVoiceDest = audioContext.createMediaStreamDestination()
+    if (ktvRecVoiceSource !== micToneNode) {
+      try {
+        micToneNode.connect(ktvRecVoiceDest)
+        ktvRecVoiceSource = micToneNode
+      } catch {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+export const startKtvRecording = (options?: { source?: KtvRecordingSource, startAt?: number }): boolean => {
+  try {
+    initAdvancedAudioFeatures()
+  } catch (err) {
+    console.error('Start KTV recording failed:', err)
+    return false
+  }
+  if (ktvRecording) {
     // 旧录音器还在停止过程中：等它 stop 事件结束后再开新的
     if (!ktvRecordStartQueued) {
       ktvRecordStartQueued = true
       ktvRecordWaiters.push(() => {
         ktvRecordStartQueued = false
-        startKtvRecording()
+        startKtvRecording(options)
       })
     }
     return true
   }
-  if (!audioContext || !gainNode) return false
+  const source: KtvRecordingSource = options?.source == 'phone' ? 'phone' : 'desktop'
+  if (!ensureKtvRecordDestinations(source)) return false
   try {
-    if (!ktvRecordDest) {
-      ktvRecordDest = audioContext.createMediaStreamDestination()
-      // 在最终输出节点取一份流（含伴奏 + 麦克风），不影响正常发声
-      gainNode.connect(ktvRecordDest)
-    }
-    ktvRecordMime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus' : 'audio/webm'
-    ktvRecordChunks = []
-    const recorder = new MediaRecorder(ktvRecordDest.stream, { mimeType: ktvRecordMime, audioBitsPerSecond: 128000 })
-    recorder.addEventListener('dataavailable', (event) => {
-      if (event.data?.size) ktvRecordChunks.push(event.data)
-    })
-    recorder.addEventListener('stop', () => {
-      const chunks = ktvRecordChunks
-      const duration = ktvRecordStartedAt ? (Date.now() - ktvRecordStartedAt) / 1000 : 0
-      ktvRecordChunks = []
-      ktvRecorder = null
-      ktvRecordStartedAt = 0
-      const resolve = ktvRecordResolve
-      ktvRecordResolve = null
-      const blob = new Blob(chunks, { type: ktvRecordMime })
-      const finish = (result: { buffer: ArrayBuffer, duration: number } | null) => {
-        resolve?.(result)
-        // 收尾完成后再处理排队中的开录请求
-        const waiters = ktvRecordWaiters
-        ktvRecordWaiters = []
-        waiters.forEach(cb => { cb() })
+    ktvRecordingMime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus' : 'audio/webm'
+    const accompaniment = ktvRecAccompDest ? createKtvRecorder(ktvRecAccompDest.stream, ktvRecordingMime) : null
+    const voice = source == 'desktop' && ktvRecVoiceDest
+      ? createKtvRecorder(ktvRecVoiceDest.stream, ktvRecordingMime)
+      : null
+    const session: KtvRecordingSession = { source, voice, accompaniment, timer: null, startedAt: 0 }
+    const startNow = () => {
+      if (ktvRecording !== session) return
+      session.timer = null
+      session.startedAt = Date.now()
+      try {
+        voice?.start()
+        accompaniment?.start()
+      } catch (err) {
+        console.error('Start KTV recording failed:', err)
       }
-      void blob.arrayBuffer()
-        .then(buffer => { finish({ buffer, duration }) })
-        .catch(() => { finish(null) })
-    })
-    recorder.start(1000)
-    ktvRecorder = recorder
-    ktvRecordStartedAt = Date.now()
+    }
+    const startAt = Number(options?.startAt)
+    const delay = Number.isFinite(startAt) && startAt > 0 ? startAt - Date.now() : 0
+    ktvRecording = session
+    if (delay > 5) session.timer = window.setTimeout(startNow, delay)
+    else startNow()
     return true
   } catch (err) {
     console.error('Start KTV recording failed:', err)
+    ktvRecording = null
     return false
   }
 }
 
-export const stopKtvRecording = async(): Promise<{ buffer: ArrayBuffer, duration: number } | null> => new Promise((resolve) => {
-  if (!ktvRecorder) {
-    resolve(null)
-    return
+export const stopKtvRecording = async(): Promise<KtvRecordingResult | null> => {
+  const session = ktvRecording
+  if (!session) return null
+  ktvRecording = null
+  if (session.timer != null) {
+    clearTimeout(session.timer)
+    session.timer = null
   }
-  ktvRecordResolve = resolve
-  try {
-    ktvRecorder.stop()
-  } catch {
-    ktvRecorder = null
-    resolve(null)
-  }
-})
+  const duration = session.startedAt ? Math.max(0, (Date.now() - session.startedAt) / 1000) : 0
+  const [voiceBlob, accompBlob] = await Promise.all([
+    session.voice ? session.voice.stop() : Promise.resolve<Blob | null>(null),
+    session.accompaniment ? session.accompaniment.stop() : Promise.resolve<Blob | null>(null),
+  ])
+  const voiceBuffer = await blobToBuffer(voiceBlob)
+  const accompanimentBuffer = await blobToBuffer(accompBlob)
+  // 收尾完成后处理排队中的开录请求
+  const waiters = ktvRecordWaiters
+  ktvRecordWaiters = []
+  waiters.forEach(cb => { cb() })
+  if (!voiceBuffer && !accompanimentBuffer) return null
+  const result: KtvRecordingResult = { duration }
+  if (voiceBuffer) result.voiceBuffer = voiceBuffer
+  if (accompanimentBuffer) result.accompanimentBuffer = accompanimentBuffer
+  return result
+}
 
-export const isKtvRecording = () => ktvRecorder != null
+export const isKtvRecording = () => ktvRecording != null
+
+// 临时静音/恢复电脑最终输出（内部录音分支取自 gainNode 之前，不受影响）
+export const setKtvOutputMuted = (muted: boolean) => {
+  ktvOutputMuted = !!muted
+  if (!gainNode || !audioContext) return
+  const now = audioContext.currentTime || 0
+  const target = ktvOutputMuted ? 0 : 1
+  try {
+    gainNode.gain.cancelScheduledValues(now)
+    gainNode.gain.setValueAtTime(gainNode.gain.value, now)
+    gainNode.gain.linearRampToValueAtTime(target, now + 0.05)
+  } catch {
+    gainNode.gain.value = target
+  }
+}
 
 /* ---------- K歌：音准检测（麦克风支路挂自相关 Worklet） ---------- */
 

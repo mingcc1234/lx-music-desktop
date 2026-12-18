@@ -8,7 +8,7 @@
     <meta name="referrer" content="no-referrer" />
     <title>家庭K歌 · 手机点歌</title>
     <link rel="icon" href="data:," />
-    <link rel="stylesheet" href="./style.css" />
+    <link rel="stylesheet" href="/ktv/style.css" />
   </head>
   <body>
     <div id="net-banner" class="net-banner" role="status" aria-live="polite" hidden></div>
@@ -75,8 +75,9 @@
         </div>
       </section>
 
-      <nav class="tabs" role="tablist" aria-label="点歌、热门、队列、已唱与收藏">
+      <nav class="tabs" role="tablist" aria-label="点歌、歌词、热门、队列、已唱与收藏">
         <button id="tab-search" class="tab is-active" type="button" role="tab" data-tab="search">点歌</button>
+        <button id="tab-lyrics" class="tab" type="button" role="tab" data-tab="lyrics">歌词</button>
         <button id="tab-hot" class="tab" type="button" role="tab" data-tab="hot">热门</button>
         <button id="tab-queue" class="tab" type="button" role="tab" data-tab="queue">
           已点<em class="tab__badge" id="queue-badge">0</em>
@@ -84,7 +85,6 @@
         <button id="tab-history" class="tab" type="button" role="tab" data-tab="history">已唱</button>
         <button id="tab-fav" class="tab" type="button" role="tab" data-tab="favorite">收藏</button>
         <button id="tab-record" class="tab" type="button" role="tab" data-tab="record">录音</button>
-        <button id="tab-mic" class="tab" type="button" role="tab" data-tab="mic">话筒</button>
       </nav>
 
       <section id="panel-search" class="panel" role="tabpanel" aria-label="点歌">
@@ -134,6 +134,18 @@
         <div id="results" class="list"></div>
       </section>
 
+      <section id="panel-lyrics" class="panel" role="tabpanel" aria-label="歌词" hidden>
+        <div class="list-head">
+          <span class="list-head__title" id="lyrics-title">歌词</span>
+          <span class="list-head__count" id="lyrics-state"></span>
+        </div>
+        <div class="lyrics-view" id="lyrics-view" data-font="1" hidden>
+          <div class="lyrics-list" id="lyrics-list"></div>
+        </div>
+        <p class="lyrics-empty" id="lyrics-empty">点歌后这里会显示逐字歌词</p>
+        <p class="list-hint">点击歌词行可跳转到对应进度；上下滑动可回看，松手约 4 秒后自动回到当前歌词。字号与偏移可在遥控面板调整。</p>
+      </section>
+
       <section id="panel-hot" class="panel" role="tabpanel" aria-label="热门榜" hidden>
         <div class="list-head">
           <span class="list-head__title">热门榜</span>
@@ -177,29 +189,29 @@
           <span class="list-head__count" id="record-count">0 首</span>
           <button id="btn-record" class="chip chip--record" type="button">开始录音</button>
         </div>
-        <p class="list-hint">录音只存在电脑上，最多保留最近 500MB；唱完可在这里回放、导出到电脑「下载」目录，或删掉。</p>
-        <div id="recordings" class="list"></div>
-      </section>
-
-      <section id="panel-mic" class="panel" role="tabpanel" aria-label="手机话筒" hidden>
-        <div class="list-head">
-          <span class="list-head__title">手机当话筒</span>
-          <span class="list-head__count" id="phone-mic-state">未开启</span>
+        <div class="record-source">
+          <span class="vocal-ctrl__label">录音来源</span>
+          <div class="seg seg--fill" id="record-source-seg">
+            <button class="seg__btn is-active" type="button" data-record-source="desktop">电脑麦克风</button>
+            <button class="seg__btn" type="button" data-record-source="phone">手机麦克风</button>
+          </div>
         </div>
-        <p class="list-hint" id="phone-mic-hint">开启后这台手机的声音会在 K歌 演唱时实时传到电脑，参与混响、录音和评分；为降低延迟与回声，开启手机话筒时会自动关闭混响。请保持本页面在前台。</p>
+        <p class="list-hint" id="record-hint">录音只存在电脑上，最多保留最近 500MB；可选择电脑麦克风或手机麦克风录制，回放时可只听录音或叠加伴奏。录音时电脑会同步录制伴奏轨。</p>
         <div class="phone-mic-card">
-          <div class="phone-mic-level" aria-hidden="true"><i id="phone-mic-level-fill"></i></div>
-          <button id="btn-phone-mic" class="btn btn--primary btn--block" type="button">开启手机话筒</button>
-          <p class="phone-mic-tip" id="phone-mic-tip"></p>
+          <div class="list-head">
+            <span class="list-head__title">本地监听</span>
+            <span class="list-head__count" id="phone-monitor-state">未开启</span>
+          </div>
           <button id="btn-phone-monitor" class="btn btn--monitor btn--block" type="button">开启手机本地监听</button>
+          <p class="phone-mic-tip" id="phone-monitor-tip"></p>
           <div class="phone-mic-monitor-row">
             <span class="phone-mic-monitor-label">监听音量</span>
             <input id="phone-monitor-volume" class="range" type="range" min="0" max="100" step="1" value="80" aria-label="本地监听音量" />
             <span class="phone-mic-monitor-val" id="phone-monitor-volume-val">80</span>
           </div>
-          <p class="phone-mic-tip">本地监听为手机本机实时直通（零网络延迟），建议佩戴耳机避免与电脑/电视音箱产生啸叫；开启后仍会同时发送到电脑/大屏。</p>
+          <p class="phone-mic-tip">本地监听为手机本机实时直通（零网络延迟），仅在本机播放手机麦克风声音，不会发送到电脑；建议佩戴耳机避免与电脑/电视音箱产生啸叫。</p>
         </div>
-        <p class="list-hint">提示：手机外放的音乐也会被麦克风录进去，建议手机靠近嘴边，电脑 / 电视伴奏音量不要开太大；切到后台或关闭页面会自动停止。</p>
+        <div id="recordings" class="list"></div>
       </section>
     </section>
 
@@ -271,7 +283,12 @@
             <button class="seg__btn" type="button" data-output="browser">仅大屏</button>
           </div>
         </div>
-        <p class="vocal-ctrl__hint" id="output-hint">电脑：仅电脑发声；电脑 + 大屏：电脑与大屏浏览器同时发声；仅大屏：只由大屏浏览器发声。手机不发声，大屏若需点击才能出声会弹框提示。</p>
+        <p class="vocal-ctrl__hint" id="output-hint">电脑：仅电脑发声；电脑 + 大屏：电脑与大屏浏览器同时发声；仅大屏：只由大屏浏览器发声。手机默认不发声，可在下方单独开启本机播放歌曲；大屏若需点击才能出声会弹框提示。</p>
+        <div class="vocal-ctrl__row">
+          <span class="vocal-ctrl__label">本机播放歌曲</span>
+          <button id="btn-phone-music" class="btn btn--music output-ctrl__music-btn" type="button">开启本机播放歌曲</button>
+        </div>
+        <p class="vocal-ctrl__hint" id="phone-music-tip">开启后仅这台手机同步播放当前歌曲，其他手机不受影响；与本地监听互不影响。</p>
       </div>
 
       <div class="lyric-ctrl">
@@ -366,6 +383,6 @@
 
     <div id="toast" class="toast" hidden role="status"></div>
 
-    <script src="./app.js"></script>
+    <script src="/ktv/app.js"></script>
   </body>
 </html>

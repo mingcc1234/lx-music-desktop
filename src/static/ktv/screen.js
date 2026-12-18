@@ -22,6 +22,14 @@
     retry: 0,
     retryTimer: null,
     rejoinPromise: null,
+    // 连接健康检查：最近收到服务器消息的时间与 WebSocket 建立时间
+    lastServerMessageAt: 0,
+    wsCreatedAt: 0,
+    // 网络时钟同步：通过 ping/pong RTT 估算本机与服务器的时钟差，抵消网络延迟
+    clockOffset: null,
+    clockRtt: 0,
+    pingSentAt: 0,
+    pongSamples: [],
     lyricQueueId: null,
     lyricLines: [],
     lyricNodes: [],
@@ -90,20 +98,16 @@
     audioBlocked: false,
     autoplayProbed: false,
     audioSeekGuardAt: 0,
+    // 实时播放进度时钟（由主机 WS 下发）与本地对齐状态
+    playbackSync: null,
+    playbackSyncOffset: null,
+    audioLastAlignSeekAt: 0,
+    audioAlignTickAt: 0,
+    audioRateAdjusting: false,
     // 浏览器输出设备选择（Chromium 支持 setSinkId 时可用）
     audioSinkId: '',
     soundDevicesSupported: false,
     soundDevices: [],
-    // 手机麦克风混音（大屏浏览器发声时由主进程直接转发 PCM 帧，使用独立 AudioContext，避免影响伴奏播放）
-    phoneMicWorkletReady: false,
-    phoneMicWorkletPromise: null,
-    phoneMicWorkletFailed: false,
-    phoneMicCtx: null,
-    phoneMicHpf: null,
-    phoneMicGain: null,
-    phoneMicNodes: {},
-    phoneMicResumeAt: 0,
-    phoneMicGestureTipShown: false,
   }
 
   var SPECTRUM_BARS = 32
@@ -172,16 +176,33 @@
     })
   }
 
+  // 带超时的 fetch，避免断网/主机休眠时请求一直挂起导致重连卡死
+  function fetchWithTimeout(url, options, timeoutMs) {
+    if (typeof AbortController !== 'function') return fetch(url, options)
+    var controller = new AbortController()
+    var timer = setTimeout(function () {
+      try { controller.abort() } catch (e) {}
+    }, timeoutMs || 8000)
+    options = Object.assign({}, options, { signal: controller.signal })
+    return fetch(url, options).then(function (res) {
+      clearTimeout(timer)
+      return res
+    }, function (err) {
+      clearTimeout(timer)
+      throw err
+    })
+  }
+
   function apiRequest(path, options) {
     options = options || {}
     var headers = { 'Content-Type': 'application/json' }
     if (app.token) headers.Authorization = 'Bearer ' + app.token
-    var request = fetch('/ktv/api' + path, {
+    var request = fetchWithTimeout('/ktv/api' + path, {
       method: options.method || 'GET',
       headers: headers,
       body: options.body ? JSON.stringify(options.body) : undefined,
       cache: 'no-store',
-    }).catch(function () {
+    }, 8000).catch(function () {
       var netError = new Error('网络已断开，正在重连…')
       netError.code = 'network'
       markConnectionLost()
@@ -338,6 +359,7 @@
       if (data.session) {
         app.snapshot = data.session
         renderAll()
+        if (data.session.sync) refreshPlaybackSync(data.session.sync)
       }
       connectWs()
       loadInvite()
@@ -371,6 +393,7 @@
     return api('/session').then(function (session) {
       app.snapshot = session
       renderAll()
+      if (session && session.sync) refreshPlaybackSync(session.sync)
       connectWs()
       loadInvite()
     })
@@ -380,6 +403,7 @@
     return api('/session').then(function (session) {
       app.snapshot = session
       renderAll()
+      if (session && session.sync) refreshPlaybackSync(session.sync)
     }).catch(function (err) {
       if (err && err.code === 'network') markConnectionLost()
     })
@@ -444,6 +468,92 @@
     }
   }
 
+  // 强制丢弃当前连接并进入重连流程（用于心跳超时等半开连接）
+  function forceReconnect() {
+    var ws = app.ws
+    app.ws = null
+    app.wsConnected = false
+    if (ws) {
+      ws.onclose = null
+      ws.onmessage = null
+      try { ws.close() } catch (e) {}
+    }
+    if (app.retryTimer) {
+      clearTimeout(app.retryTimer)
+      app.retryTimer = null
+    }
+    if (!app.token) return
+    app.online = navigator.onLine !== false
+    app.retry += 1
+    setConnectionState(app.online ? 'reconnecting' : 'offline')
+    var delay = Math.min(MAX_RETRY_DELAY, 1000 * Math.pow(2, Math.min(app.retry - 1, 3)))
+    scheduleReconnect(delay)
+  }
+
+  // 通过 WebSocket ping/pong 测量 RTT，估算本机与服务器的时钟差（本地时间 - 服务器时间）
+  function handleClockPong(serverTime) {
+    var sentAt = app.pingSentAt
+    app.pingSentAt = 0
+    var now = Date.now()
+    var ts = Number(serverTime)
+    if (!sentAt || !isFinite(ts) || ts <= 0) return
+    var rtt = Math.max(0, now - sentAt)
+    // 上下行各占一半 RTT，用 serverTime 对齐后得到时钟差
+    var offset = sentAt - ts + rtt / 2
+    app.pongSamples.push({ rtt: rtt, offset: offset })
+    if (app.pongSamples.length > 8) app.pongSamples.shift()
+    var best = app.pongSamples[0]
+    for (var i = 1; i < app.pongSamples.length; i++) {
+      if (app.pongSamples[i].rtt < best.rtt) best = app.pongSamples[i]
+    }
+    app.clockOffset = best.offset
+    app.clockRtt = best.rtt
+  }
+
+  function sendClockPing() {
+    var ws = app.ws
+    if (!ws || ws.readyState !== 1) return
+    var now = Date.now()
+    if (app.pingSentAt && now - app.pingSentAt < 1500) return
+    app.pingSentAt = now
+    try {
+      ws.send(JSON.stringify({ type: 'ping' }))
+    } catch (e) {}
+  }
+
+  // 大屏端心跳：主动探活并检测半开连接，电视休眠/断网恢复后能自动重连
+  function checkConnectionHealth() {
+    if (!app.token) return
+    var ws = app.ws
+    var now = Date.now()
+    if (ws && ws.readyState === 1) {
+      if (app.lastServerMessageAt && now - app.lastServerMessageAt > 25000) {
+        forceReconnect()
+        return
+      }
+      try {
+        ws.send(JSON.stringify({ type: 'ping' }))
+      } catch (e) {
+        forceReconnect()
+      }
+      return
+    }
+    if (ws && ws.readyState === 0 && app.wsCreatedAt && now - app.wsCreatedAt > 10000) {
+      forceReconnect()
+      return
+    }
+    if (ws && ws.readyState >= 2) {
+      forceReconnect()
+      return
+    }
+    if (!ws && !app.retryTimer) {
+      app.retry += 1
+      app.wsConnected = false
+      setConnectionState(app.online === false ? 'offline' : 'reconnecting')
+      scheduleReconnect(Math.min(MAX_RETRY_DELAY, 1000 * Math.pow(2, Math.min(app.retry - 1, 3))))
+    }
+  }
+
   function connectWs() {
     if (!app.token) return
     closeWs()
@@ -451,22 +561,25 @@
     var ws = new WebSocket(protocol + '://' + location.host + '/ktv/ws?k=' + encodeURIComponent(app.token))
     ws.binaryType = 'arraybuffer'
     app.ws = ws
+    app.wsCreatedAt = Date.now()
+    app.lastServerMessageAt = Date.now()
     ws.onopen = function () {
+      if (app.ws !== ws) return
       app.wsConnected = true
       app.retry = 0
       app.online = true
+      app.lastServerMessageAt = Date.now()
       setConnectionState('online')
       refreshSession().then(function () {
         syncAudio()
       })
+      sendClockPing()
       loadInvite()
       checkAssetVersion()
     }
     ws.onmessage = function (event) {
-      if (typeof event.data !== 'string') {
-        handleScreenPhoneMicFrame(event.data)
-        return
-      }
+      if (app.ws !== ws) return
+      app.lastServerMessageAt = Date.now()
       var message
       try {
         message = JSON.parse(event.data)
@@ -476,13 +589,14 @@
       handleWsMessage(message)
     }
     ws.onclose = function () {
+      if (app.ws !== ws) return
       app.ws = null
       app.wsConnected = false
       if (!app.token) return
       app.online = navigator.onLine !== false
       app.retry += 1
       setConnectionState(app.online ? 'reconnecting' : 'offline')
-      var delay = Math.min(MAX_RETRY_DELAY, 1000 * Math.pow(2, app.retry - 1))
+      var delay = Math.min(MAX_RETRY_DELAY, 1000 * Math.pow(2, Math.min(app.retry - 1, 3)))
       scheduleReconnect(delay)
     }
   }
@@ -494,6 +608,14 @@
       case 'snapshot':
         app.snapshot = message.data
         renderAll()
+        refreshPlaybackSync(message.data && message.data.sync)
+        break
+      case 'pong':
+        app.lastServerMessageAt = Date.now()
+        handleClockPong(message.data)
+        break
+      case 'sync':
+        refreshPlaybackSync(message.data)
         break
       case 'state':
         app.snapshot.state = message.data
@@ -653,6 +775,137 @@
     app.sync.playing = !!(state && state.status === 'playing')
     app.sync.at = Date.now()
     syncAudio()
+  }
+
+  // 实时播放进度时钟：记录主机下发的进度与本地接收时刻，驱动进度条并用于本屏音频对齐
+  function refreshPlaybackSync(data) {
+    if (!data || typeof data !== 'object') return
+    var queueId = typeof data.queueId === 'string' ? data.queueId : ''
+    var status = data.status === 'playing' ? 'playing' : data.status === 'paused' ? 'paused' : 'stoped'
+    var progress = Number(data.progress)
+    if (!isFinite(progress) || progress < 0) progress = 0
+    var duration = Number(data.duration)
+    if (!isFinite(duration) || duration < 0) duration = 0
+    var now = Date.now()
+    // 用主机时间戳换算到本机时钟：优先使用 ping/pong 测得的时钟差（含网络延迟补偿），
+    // 还未测出时退化为最小单程延迟样本，避免网络抖动造成进度回跳
+    var serverAt = Number(data.at)
+    var offset = 0
+    if (isFinite(serverAt) && serverAt > 0) {
+      if (app.clockOffset != null) {
+        offset = app.clockOffset
+        app.playbackSyncOffset = offset
+      } else {
+        var sample = now - serverAt
+        if (app.playbackSyncOffset == null) app.playbackSyncOffset = sample
+        else if (sample < app.playbackSyncOffset) app.playbackSyncOffset = sample
+        else app.playbackSyncOffset += 0.05
+        offset = app.playbackSyncOffset
+      }
+      app.playbackSync = {
+        queueId: queueId,
+        status: status,
+        progress: progress,
+        duration: duration,
+        at: serverAt + offset,
+        playbackOwner: data.playbackOwner || 'desktop',
+      }
+    } else {
+      app.playbackSyncOffset = null
+      app.playbackSync = {
+        queueId: queueId,
+        status: status,
+        progress: progress,
+        duration: duration,
+        at: now,
+        playbackOwner: data.playbackOwner || 'desktop',
+      }
+    }
+    var nowPlaying = app.snapshot && app.snapshot.nowPlaying
+    var currentQueueId = nowPlaying && nowPlaying.queueId
+    if (!currentQueueId || !queueId || currentQueueId === queueId) {
+      app.sync.progress = progress
+      app.sync.duration = duration || app.sync.duration
+      app.sync.playing = status === 'playing'
+      app.sync.at = app.playbackSync.at
+    }
+    alignBrowserAudioClock()
+  }
+
+  function getSyncTargetProgress() {
+    var sync = app.playbackSync
+    if (!sync || !sync.queueId) return null
+    var progress = sync.progress
+    if (sync.status === 'playing') progress += Math.max(0, Date.now() - sync.at) / 1000
+    if (sync.duration > 0) progress = Math.min(sync.duration, Math.max(0, progress))
+    return Math.max(0, progress)
+  }
+
+  // 仅「电脑 + 大屏同时发声」时大屏跟随电脑时钟；仅大屏发声时本屏本身就是基准，不做自对齐
+  function canFollowMasterClock() {
+    return isActiveBrowserPlayer() && getPlaybackOwner() === 'both'
+  }
+
+  function getLiveSyncTargetForCurrent() {
+    if (!canFollowMasterClock()) return null
+    var sync = app.playbackSync
+    if (!sync || !sync.queueId || sync.queueId !== app.audioQueueId) return null
+    return getSyncTargetProgress()
+  }
+
+  function setAudioPlaybackRate(audio, rate) {
+    var next = Math.round(rate * 1000) / 1000
+    var current = Number(audio.playbackRate) || 1
+    if (Math.abs(current - next) < 0.0005) return
+    try { audio.playbackRate = next } catch (e) {}
+  }
+
+  // 把本屏音频进度对齐到电脑端实时进度：偏差大时跳转（带冷却避免频繁 seek 卡顿），
+  // 偏差较小时用小幅速率修正平滑追上，并带回差避免速率反复切换
+  function alignBrowserAudioClock() {
+    if (!canFollowMasterClock()) return
+    var audio = app.audio
+    if (!audio || !app.audioQueueId) return
+    var sync = app.playbackSync
+    if (!sync || !sync.queueId || sync.queueId !== app.audioQueueId) return
+    if (audio.readyState < 1) return
+    var target = getSyncTargetProgress()
+    if (target == null) return
+    var now = Date.now()
+    if (sync.status !== 'playing') {
+      if (audio.paused && !audio.seeking && Math.abs((Number(audio.currentTime) || 0) - target) > 0.25 && now - app.audioLastAlignSeekAt > 600) {
+        try {
+          audio.currentTime = target
+          app.audioLastAlignSeekAt = now
+        } catch (e) {}
+      }
+      app.audioRateAdjusting = false
+      setAudioPlaybackRate(audio, 1)
+      return
+    }
+    if (audio.paused || audio.seeking || audio.readyState < 2) return
+    if (now - app.audioLastAlignSeekAt < 1200) return
+    var drift = (Number(audio.currentTime) || 0) - target
+    var abs = Math.abs(drift)
+    if (abs > 0.25) {
+      try {
+        audio.currentTime = Math.max(0, target)
+        app.audioLastAlignSeekAt = now
+      } catch (e) {}
+      app.audioRateAdjusting = false
+      setAudioPlaybackRate(audio, 1)
+      return
+    }
+    if (abs > (app.audioRateAdjusting ? 0.02 : 0.05)) {
+      app.audioRateAdjusting = true
+      var rate = 1 - drift * 0.35
+      if (rate > 1.04) rate = 1.04
+      if (rate < 0.96) rate = 0.96
+      setAudioPlaybackRate(audio, rate)
+    } else if (app.audioRateAdjusting) {
+      app.audioRateAdjusting = false
+      setAudioPlaybackRate(audio, 1)
+    }
   }
 
   function renderAll() {
@@ -825,7 +1078,6 @@
       var promise = ctx.setSinkId(app.audioSinkId || '')
       if (promise && promise.catch) promise.catch(function () {})
     } catch (e) {}
-    applyScreenPhoneMicSink(app.phoneMicCtx)
   }
 
   /* ---------- 升降调（Web Audio 实时变调） ---------- */
@@ -973,11 +1225,6 @@
   }
 
   function handlePitchGesture() {
-    // 用户手势内创建/恢复手机麦独立音频上下文（不触碰伴奏播放链路）
-    if (isActiveBrowserPlayer() && !app.phoneMicWorkletReady && !app.phoneMicWorkletFailed) {
-      ensureScreenPhoneMicGraph()
-    }
-    resumeScreenPhoneMicContext()
     if (!app.audioCtx) return
     if (app.audioCtx.state === 'running') {
       if (app.pitchPending) applyPitchRouting()
@@ -986,148 +1233,6 @@
     resumePitchContext().then(function () {
       applyPitchRouting()
     })
-  }
-
-  /* ---------- 手机麦克风混音（大屏浏览器发声时，独立 AudioContext，不影响伴奏 <audio>） ---------- */
-
-  function applyScreenPhoneMicSink(ctx) {
-    if (!ctx || typeof ctx.setSinkId !== 'function') return
-    try {
-      var promise = ctx.setSinkId(app.audioSinkId || '')
-      if (promise && promise.catch) promise.catch(function () {})
-    } catch (e) {}
-  }
-
-  function applyScreenPhoneMicGain() {
-    var gain = app.phoneMicGain
-    var ctx = app.phoneMicCtx
-    if (!gain || !ctx) return
-    var snapshot = app.snapshot || {}
-    var volume = typeof snapshot.micVolume === 'number' ? snapshot.micVolume : 1
-    var target = snapshot.micMuted ? 0 : Math.max(0, Math.min(1, volume))
-    var now = ctx.currentTime || 0
-    try {
-      gain.gain.cancelScheduledValues(now)
-      gain.gain.setValueAtTime(gain.gain.value, now)
-      gain.gain.linearRampToValueAtTime(target, now + 0.04)
-    } catch (e) {
-      gain.gain.value = target
-    }
-  }
-
-  function resumeScreenPhoneMicContext() {
-    var ctx = app.phoneMicCtx
-    if (!ctx || ctx.state === 'running') return Promise.resolve()
-    try {
-      var promise = ctx.resume()
-      return promise && promise.then ? promise.catch(function () {}) : Promise.resolve()
-    } catch (e) {
-      return Promise.resolve()
-    }
-  }
-
-  function ensureScreenPhoneMicGraph() {
-    if (app.phoneMicWorkletReady) return Promise.resolve(true)
-    if (app.phoneMicWorkletFailed) return Promise.resolve(false)
-    if (app.phoneMicWorkletPromise) return app.phoneMicWorkletPromise
-    var AudioCtx = window.AudioContext || window.webkitAudioContext
-    if (!AudioCtx || !window.AudioWorkletNode) {
-      app.phoneMicWorkletFailed = true
-      return Promise.resolve(false)
-    }
-    app.phoneMicWorkletPromise = new Promise(function (resolve) {
-      var ctx
-      try {
-        ctx = new AudioCtx({ latencyHint: 'interactive' })
-      } catch (e) {
-        resolve(false)
-        return
-      }
-      app.phoneMicCtx = ctx
-      if (!ctx.audioWorklet || typeof ctx.audioWorklet.addModule !== 'function') {
-        resolve(false)
-        return
-      }
-      applyScreenPhoneMicSink(ctx)
-      ctx.audioWorklet.addModule('/ktv/screen-phone-mic-worklet.js').then(function () {
-        app.phoneMicHpf = ctx.createBiquadFilter()
-        app.phoneMicHpf.type = 'highpass'
-        app.phoneMicHpf.frequency.value = 100
-        app.phoneMicGain = ctx.createGain()
-        app.phoneMicGain.gain.value = 1
-        app.phoneMicHpf.connect(app.phoneMicGain)
-        app.phoneMicGain.connect(ctx.destination)
-        app.phoneMicWorkletReady = true
-        applyScreenPhoneMicGain()
-        resolve(true)
-      }).catch(function () {
-        resolve(false)
-      })
-    }).then(function (ok) {
-      if (!ok) app.phoneMicWorkletFailed = true
-      app.phoneMicWorkletPromise = null
-      return ok
-    })
-    return app.phoneMicWorkletPromise
-  }
-
-  function ensureScreenPhoneMicNode(streamId) {
-    var node = app.phoneMicNodes[streamId]
-    if (node) return node
-    var ctx = app.phoneMicCtx
-    if (!ctx || !app.phoneMicHpf) return null
-    try {
-      node = new window.AudioWorkletNode(ctx, 'screen-phone-mic-processor', {
-        numberOfInputs: 0,
-        numberOfOutputs: 1,
-        outputChannelCount: [1],
-      })
-      node.connect(app.phoneMicHpf)
-      app.phoneMicNodes[streamId] = node
-      return node
-    } catch (e) {
-      return null
-    }
-  }
-
-  // 主进程转发的手机麦二进帧：streamId(1) + version(1) + sampleRate(4) + seq(2) + PCM(Int16LE)
-  function handleScreenPhoneMicFrame(data) {
-    if (!(data instanceof ArrayBuffer) || data.byteLength <= 8) return
-    if (!isActiveBrowserPlayer()) return
-    var bytes = new Uint8Array(data)
-    if (bytes[1] !== 1) return
-    var view = new DataView(data)
-    var streamId = bytes[0]
-    var sampleRate = view.getUint32(2, true)
-    var pcmBytes = data.byteLength - 8
-    if (pcmBytes % 2 !== 0) pcmBytes--
-    if (pcmBytes <= 0) return
-    if (!app.phoneMicWorkletReady) {
-      if (!app.phoneMicWorkletFailed) ensureScreenPhoneMicGraph()
-      return
-    }
-    var ctx = app.phoneMicCtx
-    if (!ctx) return
-    if (ctx.state !== 'running') {
-      // 浏览器限制自动播放时需用户点击一次解锁音频上下文
-      var now = Date.now()
-      if (now - app.phoneMicResumeAt > 500) {
-        app.phoneMicResumeAt = now
-        resumeScreenPhoneMicContext()
-      }
-      if (!app.phoneMicGestureTipShown) {
-        app.phoneMicGestureTipShown = true
-        toast('点击大屏任意位置以启用手机话筒')
-      }
-      return
-    }
-    var node = ensureScreenPhoneMicNode(streamId)
-    if (!node) return
-    var copy = new Uint8Array(pcmBytes)
-    copy.set(bytes.subarray(8, 8 + pcmBytes))
-    try {
-      node.port.postMessage({ type: 'audio', sampleRate: sampleRate, samples: copy.buffer }, [copy.buffer])
-    } catch (e) {}
   }
 
   function refreshSoundDevices() {
@@ -1190,9 +1295,12 @@
       if (app.audioPendingSeek > 0) {
         var target = app.audioPendingSeek
         app.audioPendingSeek = 0
+        var live = getLiveSyncTargetForCurrent()
+        if (live != null) target = live
         try {
           if (isFinite(audio.duration) && audio.duration > 0) target = Math.min(target, Math.max(0, audio.duration - 0.2))
           audio.currentTime = target
+          app.audioLastAlignSeekAt = Date.now()
         } catch (e) {}
         syncGuidePosition(target)
       }
@@ -1214,12 +1322,18 @@
       // 开声后立即上报一次，让电脑端尽快把声音交接给大屏
       reportProgress()
       syncGuideAudio(true)
+      // 开声瞬间立即按实时进度时钟校准一次
+      app.audioLastAlignSeekAt = 0
+      app.audioRateAdjusting = false
+      alignBrowserAudioClock()
       resumePitchContext().then(function () {
         if (app.pitchPending) applyPitchRouting()
       })
     })
     audio.addEventListener('pause', function () {
       if (audio !== app.audio) return
+      app.audioRateAdjusting = false
+      setAudioPlaybackRate(audio, 1)
       if (!audio.ended) reportProgress()
       syncGuideAudio()
     })
@@ -1337,6 +1451,7 @@
     }
     alt.volume = old.volume
     alt.muted = old.muted
+    setAudioPlaybackRate(alt, 1)
     // 先切换活动引用再启动新音轨、暂停旧音轨，避免旧音轨事件被误当成当前状态上报
     app.audio = alt
     app.audioAlt = old
@@ -1344,6 +1459,7 @@
     app.audioPendingSeek = 0
     app.audioReloading = false
     app.audioSeekGuardAt = Date.now()
+    app.audioLastAlignSeekAt = Date.now()
     if (shouldPlay) {
       var promise = alt.play()
       if (promise && promise.catch) {
@@ -1478,7 +1594,6 @@
       }
       return
     }
-    applyScreenPhoneMicGain()
     maybeProbeAutoplay()
     var snapshot = app.snapshot || {}
     var playUrl = snapshot.playUrl || ''
@@ -1499,9 +1614,12 @@
       clearAltAudio()
       app.audioQueueId = queueId
       app.audioPlayUrl = playUrl
-      var resumeAt = Number(state.progress) > 1 ? Number(state.progress) : 0
+      var liveResume = getLiveSyncTargetForCurrent()
+      var resumeAt = liveResume != null ? liveResume : (Number(state.progress) > 1 ? Number(state.progress) : 0)
       app.audioPendingSeek = resumeAt > 0 ? resumeAt : 0
       app.audioReloading = true
+      app.audioRateAdjusting = false
+      setAudioPlaybackRate(audio, 1)
       audio.src = playUrl + '?k=' + encodeURIComponent(app.token)
       audio.load()
       scheduleAltPreload()
@@ -1516,6 +1634,7 @@
         app.audioPendingSeek = currentAt > 0 ? currentAt : 0
         app.audioReloading = true
         app.audioSeekGuardAt = Date.now()
+        setAudioPlaybackRate(audio, 1)
         audio.src = playUrl + '?k=' + encodeURIComponent(app.token)
         audio.load()
       }
@@ -1537,11 +1656,12 @@
     } else if (!audio.paused) {
       audio.pause()
     }
-    // 手机端拖动进度/重唱后，本屏进度跟随主机下发值；同时发声时要求更紧的对齐
-    var driftLimit = getPlaybackOwner() === 'both' ? 1 : 2.5
-    if (Date.now() - app.audioSeekGuardAt > 1500 && isFinite(audio.duration) && audio.duration > 0) {
+    // 手机端拖动进度/重唱后，本屏进度跟随主机下发值；同时发声时由实时进度时钟持续对齐
+    if (getPlaybackOwner() === 'both') {
+      alignBrowserAudioClock()
+    } else if (Date.now() - app.audioSeekGuardAt > 1500 && isFinite(audio.duration) && audio.duration > 0) {
       var target = Number(state.progress) || 0
-      if (Math.abs(audio.currentTime - target) > driftLimit) {
+      if (Math.abs(audio.currentTime - target) > 2.5) {
         try { audio.currentTime = Math.max(0, Math.min(audio.duration - 0.2, target)) } catch (e) {}
       }
     }
@@ -1952,6 +2072,11 @@
   }
 
   function tick() {
+    var nowTick = Date.now()
+    if (nowTick - app.audioAlignTickAt >= 100) {
+      app.audioAlignTickAt = nowTick
+      alignBrowserAudioClock()
+    }
     var t
     if (isLocalAudio()) {
       // 本屏发声时直接用 <audio> 的真实播放时间，歌词与声音严格同步；
@@ -2115,7 +2240,10 @@
     updateClock()
     setInterval(updateClock, 1000)
     setInterval(loadInvite, INVITE_TTL)
-    setInterval(reportProgressBeat, 1000)
+    setInterval(checkConnectionHealth, 10000)
+    setInterval(sendClockPing, 2000)
+    // 仅大屏发声时本屏是进度基准，4Hz 上报让电脑端与手机拿到更新鲜的进度
+    setInterval(reportProgressBeat, 250)
     setInterval(function () {
       syncAltAudio()
       syncGuideAudio()

@@ -9,6 +9,7 @@ import { musicInfo, playMusicInfo, playInfo } from '@renderer/store/player/state
 import { appSetting } from '@renderer/store/setting'
 import { playNext } from '@renderer/core/player'
 import { updateListMusics } from '@renderer/store/list/action'
+import { ktv } from '@renderer/store/ktv'
 
 const delaySavePlayInfo = throttle(savePlayInfo, 2000)
 
@@ -179,6 +180,15 @@ export default () => {
     setNowPlayTime(getCurrentTime())
   })
 
+  // K歌演唱时以 10Hz 采样主机播放进度，减少时间轴量化误差，让大屏/手机同步更准
+  const progressSampleTimer = setInterval(() => {
+    if (!ktv.hostPlaying) return
+    const time = getCurrentTime()
+    if (!Number.isFinite(time)) return
+    if (Math.abs(time - playProgress.nowPlayTime) < 0.005) return
+    setNowPlayTime(time)
+  }, 100)
+
   let currentPlayTime = 0
   const rVisibilityChange = onVisibilityChange(() => {
     if (document.hidden) {
@@ -191,6 +201,7 @@ export default () => {
   })
 
   onBeforeUnmount(() => {
+    clearInterval(progressSampleTimer)
     rOnTimeupdate()
     rVisibilityChange()
     // window.app_event.off('play', handlePlay)

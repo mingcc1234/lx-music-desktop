@@ -1,11 +1,11 @@
 import { watch } from '@common/utils/vueTools'
 import { playKtvMusic, stop } from '@renderer/core/player'
-import { setKtvVocalMode, resetKtvVocalMode, setPitchShifter, startMic, stopMic, setMicDeviceId, setMicVolume, setMicMuted, setKtvMusicVolume, setKtvReverb, playKtvEffect, getAnalyser, startKtvRecording, stopKtvRecording, setKtvPitchListener, setKtvPitchEnabled, bindKtvStemTracks, setKtvHostAudioActive, stopLocalMic, startPhoneMic, stopPhoneMic, stopAllPhoneMics, pushPhoneMicAudio, preloadPhoneMicWorklet } from '@renderer/plugins/player'
+import { setKtvVocalMode, resetKtvVocalMode, setPitchShifter, startMic, stopMic, setMicDeviceId, setMicVolume, setMicMuted, setKtvMusicVolume, setKtvReverb, playKtvEffect, getAnalyser, startKtvRecording, stopKtvRecording, setKtvOutputMuted, setKtvPitchListener, setKtvPitchEnabled, bindKtvStemTracks, setKtvHostAudioActive } from '@renderer/plugins/player'
 import { appSetting } from '@renderer/store/setting'
 import { getLyricInfo, getMusicUrl, getPicPath } from '@renderer/core/music'
 import { ktv } from '@renderer/store/ktv'
 import { playMusicInfo, isPlay } from '@renderer/store/player/state'
-import { onKtvRequest, onKtvStem, onKtvPhoneMic, sendKtvResponse, sendKtvEnded, sendKtvAction } from '@renderer/utils/ipc'
+import { onKtvRequest, onKtvStem, sendKtvResponse, sendKtvEnded, sendKtvAction } from '@renderer/utils/ipc'
 import { startScoring, pushPitchFrame, finishScoring, isScoringActive } from './scoring'
 import { activateReadyKtvStems, checkStemReady, getCachedAudioUrl, handleKtvStemEvent, KTV_BACKGROUND_PRIORITY, ktvStems, prepareKtvStems, reportKtvStemProgress } from './stems'
 import { searchMusic, getHotSongs, loadCachedSongs } from './catalog'
@@ -13,7 +13,12 @@ import { searchMusic, getHotSongs, loadCachedSongs } from './catalog'
 // 频谱下发档位数与频率（约 10Hz）
 const SPECTRUM_BINS = 48
 const SPECTRUM_INTERVAL = 100
-let recordMusicInfo: LX.Music.MusicInfo | null = null
+interface RecordContext {
+  recordId: string
+  musicInfo: LX.Music.MusicInfo
+  source: LX.Ktv.RecordingSource
+}
+let recordContext: RecordContext | null = null
 // 从大屏发声切回电脑时，主机重新接管播放需要跳到的进度（秒）
 let pendingStartSeek = 0
 // 上次同步给音频链的主机 KTV 播放状态，用于判断是否需要清理分轨
@@ -85,23 +90,36 @@ const handleRequest = async(request: LX.Ktv.BridgeRequest) => {
       case 'effect':
         playKtvEffect(request.params?.kind)
         return { ok: true, data: true }
-      // 录音：接管最终混音输出，一首一文件
-      case 'recordStart':
-        recordMusicInfo = request.params?.musicInfo ?? null
-        return { ok: true, data: startKtvRecording() }
+      // 仅大屏发声时录音：临时静音电脑输出，仅保留内部录音分支
+      case 'outputMute':
+        setKtvOutputMuted(!!request.params?.muted)
+        return { ok: true, data: true }
+      // 录音：人声轨 + 伴奏轨双路录制；手机麦克风来源只录伴奏轨，人声由手机本地上传
+      case 'recordStart': {
+        const musicInfo = request.params?.musicInfo
+        const recordId = typeof request.params?.recordId === 'string' ? request.params.recordId : ''
+        const source: LX.Ktv.RecordingSource = request.params?.source == 'phone' ? 'phone' : 'desktop'
+        const startAt = Number(request.params?.startAt)
+        if (!musicInfo?.id || !recordId) return { ok: true, data: false }
+        recordContext = { recordId, musicInfo, source }
+        const ok = startKtvRecording({ source, startAt: Number.isFinite(startAt) ? startAt : 0 })
+        if (!ok && recordContext?.recordId == recordId) recordContext = null
+        return { ok: true, data: ok }
+      }
       case 'recordStop': {
-        // 先固定当前录音归属的歌曲：下一首的 recordStart 可能在录音收尾期间到达并覆盖 recordMusicInfo
-        const musicInfo = recordMusicInfo
+        // 先固定当前录音归属：下一首的 recordStart 可能在录音收尾期间到达并覆盖 recordContext
+        const context = recordContext
         const result = await stopKtvRecording()
-        if (result && musicInfo) {
+        if (result && context) {
           void sendKtvAction('recordingSave', {
-            musicInfo,
+            recordId: context.recordId,
+            musicInfo: context.musicInfo,
             duration: result.duration,
-            buffer: result.buffer,
+            voiceBuffer: result.voiceBuffer,
+            accompanimentBuffer: result.accompanimentBuffer,
           })
         }
-        // 收尾期间可能已开始下一首录音，只有仍属于本次时才清空
-        if (recordMusicInfo === musicInfo) recordMusicInfo = null
+        if (recordContext === context) recordContext = null
         return { ok: true, data: true }
       }
       default:
@@ -217,115 +235,33 @@ export default () => {
     })
   })
 
-  // 手机麦克风：主进程通过事件下发在线手机麦列表与 PCM 音频帧
-  const phoneMicClients = new Map<string, LX.Ktv.PhoneMicInfo>()
-  const phoneMicReady = new Set<string>()
-  const phoneMicStarting = new Map<string, Promise<boolean>>()
   let localMicRunning = false
   // 当前演唱会话是否已建立过麦克风链（退出演唱时统一还原音量/混响）
   let micSessionActive = false
 
-  const disposePhoneMicNodes = (keep?: Set<string>) => {
-    for (const clientId of [...phoneMicReady]) {
-      if (keep?.has(clientId)) continue
-      stopPhoneMic(clientId)
-      phoneMicReady.delete(clientId)
-    }
-  }
-
-  // 为在线手机麦创建 Worklet 节点；加载期间的首批帧直接丢弃，不影响后续播放
-  const ensurePhoneMicNode = (clientId: string) => {
-    if (phoneMicReady.has(clientId) || phoneMicStarting.has(clientId)) return
-    const task = startPhoneMic(clientId).then((ok) => {
-      phoneMicStarting.delete(clientId)
-      if (!ok) return false
-      // 启动期间可能已经结束演唱或手机已关闭话筒
-      if (!isKtvSinging() || !phoneMicClients.has(clientId)) {
-        stopPhoneMic(clientId)
-        return false
-      }
-      phoneMicReady.add(clientId)
-      return true
-    }).catch((err) => {
-      console.error('Start phone mic failed:', err)
-      phoneMicStarting.delete(clientId)
-      return false
-    })
-    phoneMicStarting.set(clientId, task)
-  }
-
   const isDesktopMicOwner = () => (ktv.session?.playbackOwner ?? 'desktop') !== 'browser'
 
-  // 麦克风来源统一调度：有手机麦时优先手机麦，否则用电脑麦克风；
-  // 仅大屏发声时手机麦由主进程直接转发给大屏混音，桌面端不参与录音混音；
-  // 退出演唱或切到仅大屏发声时释放全部并还原链路
+  // 现场演唱统一使用电脑麦克风；仅大屏发声时桌面端不参与混音，退出演唱时释放链路
   const syncKtvMic = () => {
     const singing = isKtvSinging() && isDesktopMicOwner()
     if (!singing) {
-      disposePhoneMicNodes()
       if (localMicRunning || micSessionActive) {
         localMicRunning = false
         micSessionActive = false
-        stopAllPhoneMics()
         stopMic()
       }
       return
     }
-    const activeIds = [...phoneMicClients.keys()]
-    if (activeIds.length) {
-      if (localMicRunning) {
-        localMicRunning = false
-        stopLocalMic()
-      }
-      const keep = new Set(activeIds)
-      disposePhoneMicNodes(keep)
-      micSessionActive = true
-      preloadPhoneMicWorklet()
-      for (const clientId of activeIds) ensurePhoneMicNode(clientId)
-      return
-    }
-    // 没有手机麦：释放手机节点，切回电脑麦克风
-    disposePhoneMicNodes()
     if (!localMicRunning) {
       localMicRunning = true
       micSessionActive = true
-      preloadPhoneMicWorklet()
       void startMic(appSetting['ktv.micDeviceId'])
     }
   }
 
-  const applyPhoneMicList = (mics: LX.Ktv.PhoneMicInfo[]) => {
-    phoneMicClients.clear()
-    for (const info of mics ?? []) {
-      if (info?.clientId) phoneMicClients.set(info.clientId, info)
-    }
-    ktv.phoneMics = [...phoneMicClients.values()]
-    syncKtvMic()
-  }
-
-  onKtvPhoneMic(({ params }) => {
-    if (!params) return
-    if (params.type === 'state') {
-      applyPhoneMicList(params.data?.mics ?? [])
-      return
-    }
-    if (params.type !== 'audio' || !params.data) return
-    if (!isKtvSinging() || !isDesktopMicOwner()) return
-    const { clientId, sampleRate, pcm } = params.data
-    if (!clientId || !phoneMicClients.has(clientId)) return
-    if (!phoneMicReady.has(clientId)) {
-      ensurePhoneMicNode(clientId)
-      return
-    }
-    pushPhoneMicAudio(clientId, sampleRate, pcm)
-  })
-  void sendKtvAction<LX.Ktv.PhoneMicInfo[]>('phoneMics').then((list) => {
-    applyPhoneMicList(Array.isArray(list) ? list : [])
-  }).catch(() => {})
-
   watch([() => appSetting['ktv.enable'], () => ktv.session?.nowPlaying?.queueId, () => ktv.session?.playbackOwner], syncKtvMic)
   watch(() => appSetting['ktv.micDeviceId'], (deviceId) => {
-    if (!isKtvSinging() || !isDesktopMicOwner() || phoneMicClients.size > 0) return
+    if (!isKtvSinging() || !isDesktopMicOwner()) return
     setMicDeviceId(deviceId)
   })
   syncKtvMic()
