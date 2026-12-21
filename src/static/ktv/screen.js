@@ -1735,6 +1735,16 @@
     }
   }
 
+  function getPlaybackStatusLabel(state, media, playing, paused) {
+    if (playing) return '演唱中'
+    var hint = state && typeof state.statusText === 'string' ? state.statusText.trim() : ''
+    if (state && state.status === 'error') return '播放失败' + (hint ? '：' + hint : '')
+    if (hint) return hint
+    if (paused) return '已暂停'
+    if (media) return '正在加载/缓存歌曲…'
+    return '等待点歌'
+  }
+
   function renderNow() {
     var current = getNowPlaying()
     var state = current.state
@@ -1743,7 +1753,7 @@
     var paused = state.status === 'paused'
 
     dom.stage.classList.toggle('is-playing', playing)
-    dom.nowState.textContent = playing ? '演唱中' : paused ? '已暂停' : media ? '准备中' : '等待点歌'
+    dom.nowState.textContent = getPlaybackStatusLabel(state, media, playing, paused)
 
     var title = media ? (media.name || '未知歌曲') : '今晚的家庭演唱会'
     var singer = media && media.singer ? media.singer : ''

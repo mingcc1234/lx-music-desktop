@@ -278,7 +278,11 @@
         <div :class="$style.card">
           <div :class="$style.cardHead">
             <p :class="$style.cardTitle">已点队列（{{ queue.length }}）</p>
-            <base-btn v-if="queue.length" min outline @click="clearQueue">清空队列</base-btn>
+            <div :class="$style.cacheActions">
+              <base-btn v-if="queue.length > 1" min outline @click="shuffleQueue">打乱</base-btn>
+              <base-btn min :outline="!onePerMember" @click="toggleOnePerMember">{{ onePerMember ? '一人一首：开' : '一人一首' }}</base-btn>
+              <base-btn v-if="queue.length" min outline @click="clearQueue">清空队列</base-btn>
+            </div>
           </div>
           <p v-if="!queue.length" :class="$style.tip">还没有人点歌</p>
           <ul :class="$style.queue">
@@ -803,6 +807,17 @@ export default {
         showTip(result?.message ?? '')
       })
     }
+    const onePerMember = computed(() => Number(appSetting['ktv.maxPerMember']) === 1)
+    const shuffleQueue = () => {
+      void sendKtvAction('queueShuffle').then(result => {
+        showTip(result?.message ?? '')
+      })
+    }
+    const toggleOnePerMember = () => {
+      const enabled = !onePerMember.value
+      updateSetting({ 'ktv.maxPerMember': enabled ? 1 : 0 })
+      showTip(enabled ? '已开启一人一首：每人最多同时点 1 首' : '已关闭一人一首')
+    }
     const queueAgain = (item) => {
       void sendKtvAction('queueAdd', { musicInfo: item.musicInfo, requestedBy: item.requestedBy }).then(result => {
         showTip(result?.message ?? '')
@@ -1177,6 +1192,9 @@ export default {
       moveTop,
       remove,
       clearQueue,
+      shuffleQueue,
+      onePerMember,
+      toggleOnePerMember,
       queueAgain,
       copyFixedUrl,
       copyCertUrl,

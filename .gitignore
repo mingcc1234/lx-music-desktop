@@ -71,3 +71,6 @@ publish/assets
 publish/utils/githubToken.js
 
 src/**/*-internal.js
+
+# IDE HTML 预览分享生成的临时快照
+.trae-html-share-packages/

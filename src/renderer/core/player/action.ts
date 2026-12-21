@@ -276,7 +276,8 @@ const handlePlay = (isKtv = false) => {
   sendPlayerStatus({ isKtv })
 
   resetRandomNextMusicInfo()
-  if (window.lx.restorePlayInfo) {
+  // 启动恢复上次播放信息只作用于普通播放，避免 K歌首次点播放被恢复逻辑拦截
+  if (!isKtv && window.lx.restorePlayInfo) {
     void handleRestorePlay(window.lx.restorePlayInfo)
     window.lx.restorePlayInfo = null
     return
@@ -368,6 +369,7 @@ export const playList = (listId: string, index: number) => {
  */
 export const playKtvMusic = (musicInfo: LX.Music.MusicInfo) => {
   window.lx.isPlayedStop = false
+  window.lx.restorePlayInfo = null
   clearPlayedList()
   clearTempPlayeList()
   setPlayListId(null)

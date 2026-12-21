@@ -2,7 +2,7 @@ import { app, shell } from 'electron'
 import { mainHandle, mainOn } from '@common/mainIpc'
 import { KTV_RENDERER_EVENT_NAME } from '@common/ipcNames'
 import { handleResponse } from './bridge'
-import { startServer, stopServer, getStatus, getKtvBaseUrl, getLocalRecordingBaseUrl, applyAcmeCertificateNow, sendSpectrum, sendPitch, notifyRecordingsChanged } from './server'
+import { startServer, stopServer, getStatus, getKtvBaseUrl, getLocalRecordingBaseUrl, applyAcmeCertificateNow, sendSpectrum, sendPitch, notifyRecordingsChanged, broadcastMaxPerMember } from './server'
 import { generateScreenApk, getScreenApkInfo } from './screenApk'
 import { getAcmeProgress, runAcmePreflight, confirmAcmeDnsChallenge, cancelAcmeDnsChallenge } from './acme'
 import { diagnose } from './diagnose'
@@ -19,6 +19,10 @@ export default () => {
   if (isRegistered) return
   isRegistered = true
   session.initPlaybackOwner()
+  // 设置页修改每人限点时同步给手机/大屏
+  global.lx.event_app.on('updated_config', (keys) => {
+    if (keys.includes('ktv.maxPerMember')) broadcastMaxPerMember()
+  })
   // 退出前落盘，确保队列/配置项与已缓存歌曲列表完整保存
   app.on('before-quit', () => {
     session.flushPersist()
@@ -54,6 +58,8 @@ export default () => {
         return session.removeFromQueue(params.data.queueId)
       case 'queueTop':
         return session.moveToTop(params.data.queueId)
+      case 'queueShuffle':
+        return session.shuffleQueue()
       case 'queueClear':
         return session.clearQueue()
       case 'historyRemove':
@@ -91,7 +97,7 @@ export default () => {
         const data = params.data
         const recordId = data.recordId
         if (!recordId) return { ok: false, message: '录音标识缺失' }
-        if (!recordings.hasMeta(recordId) && data.musicInfo) recordings.begin(recordId, data.musicInfo)
+        if (!recordings.hasMeta(recordId) && data.musicInfo) recordings.begin(recordId, data.musicInfo, data.requestedBy)
         let saved = false
         if (data.voiceBuffer && data.voiceBuffer.byteLength > 0) {
           saved = await recordings.savePart(recordId, 'voice', Buffer.from(data.voiceBuffer), data.duration) || saved

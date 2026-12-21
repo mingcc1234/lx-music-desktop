@@ -62,9 +62,43 @@ let currentPort = '23333'
 let currentHttpPort = ''
 let currentBindLan = true
 let certInfo: certs.KtvCertificateBundle | null = null
-// 热门榜缓存，避免频繁请求音源
-const HOT_CACHE_TTL = 10 * 60 * 1000
-let hotCache: { at: number, list: LX.Music.MusicInfo[] } | null = null
+// 榜单缓存（按榜单类型），避免频繁请求音源
+const BOARD_CACHE_TTL = 10 * 60 * 1000
+const BOARD_TYPES: LX.Ktv.BoardType[] = ['hot', 'ktv', 'new', 'rising', 'douyin']
+const boardCache = new Map<LX.Ktv.BoardType, { at: number, list: LX.Music.MusicInfo[] }>()
+const boardPending = new Map<LX.Ktv.BoardType, Promise<LX.Music.MusicInfo[]>>()
+// 拉取榜单并写入缓存；同一类型并发请求合并为一次
+const loadBoardData = async(type: LX.Ktv.BoardType): Promise<LX.Music.MusicInfo[]> => {
+  const cached = boardCache.get(type)
+  if (cached && Date.now() - cached.at <= BOARD_CACHE_TTL) return Promise.resolve(cached.list)
+  const pendingTask = boardPending.get(type)
+  if (pendingTask) return pendingTask
+  const task = request<LX.Music.MusicInfo[]>('board', { type }, 30000).then(list => {
+    const data = list ?? []
+    boardCache.set(type, { at: Date.now(), list: data })
+    return data
+  })
+  boardPending.set(type, task)
+  void task.catch(() => {}).finally(() => {
+    if (boardPending.get(type) === task) boardPending.delete(type)
+  })
+  return task
+}
+let boardWarmRunning = false
+// 后台依次预热全部榜单，手机点开榜单时可直接命中缓存
+const warmBoards = async() => {
+  if (boardWarmRunning) return
+  boardWarmRunning = true
+  try {
+    for (const type of BOARD_TYPES) {
+      try {
+        await loadBoardData(type)
+      } catch {}
+    }
+  } finally {
+    boardWarmRunning = false
+  }
+}
 let status: LX.Ktv.Status = {
   status: false,
   message: '',
@@ -343,6 +377,12 @@ export const notifyRecordingsChanged = () => {
   broadcast({ type: 'recordings', data: { at: Date.now() } })
 }
 
+// 每人限点设置变化时同步给手机/大屏（0 不限制，1 为一人一首）
+export const broadcastMaxPerMember = () => {
+  const value = Number(global.lx.appSetting['ktv.maxPerMember'])
+  broadcast({ type: 'maxPerMember', data: Number.isFinite(value) && value > 0 ? Math.floor(value) : 0 })
+}
+
 // 各字段上次广播内容：只在变化时推送，避免进度心跳导致手机/大屏反复重建列表
 let broadcastCache = {
   nowPlaying: '',
@@ -560,6 +600,8 @@ const routeApi = async(req: http.IncomingMessage, res: http.ServerResponse, url:
         session: session.getSnapshot(),
       },
     })
+    // 有家人进入手机点歌页时顺手刷新过期的榜单缓存
+    void warmBoards()
     return
   }
 
@@ -620,20 +662,32 @@ const routeApi = async(req: http.IncomingMessage, res: http.ServerResponse, url:
     return
   }
 
-  // 热门榜入口：聚合各音源热歌榜首页，带 10 分钟缓存
-  if (apiPath == '/api/hot' && method == 'GET') {
-    try {
-      if (!hotCache || Date.now() - hotCache.at > HOT_CACHE_TTL) {
-        const list = await request<LX.Music.MusicInfo[]>('hot', {}, 30000)
-        // eslint-disable-next-line require-atomic-updates
-        hotCache = { at: Date.now(), list: list ?? [] }
-      }
+  // 榜单入口：聚合各音源对应榜单首页，带 10 分钟缓存（/api/hot 兼容旧路径）
+  if ((apiPath == '/api/board' || apiPath == '/api/hot') && method == 'GET') {
+    const rawType = apiPath == '/api/hot' ? 'hot' : (url.searchParams.get('type') ?? 'hot')
+    if (!BOARD_TYPES.includes(rawType as LX.Ktv.BoardType)) {
+      sendJson(res, 400, { ok: false, message: '未知的榜单类型' })
+      return
+    }
+    const type = rawType as LX.Ktv.BoardType
+    const cached = boardCache.get(type)
+    if (cached) {
+      // 过期后先返回旧缓存，同时后台刷新，避免手机端等待
+      if (Date.now() - cached.at > BOARD_CACHE_TTL) void loadBoardData(type).catch(() => {})
       sendJson(res, 200, {
         ok: true,
-        data: { list: hotCache.list, stems: stems.checkCachedStems(hotCache.list) },
+        data: { type, list: cached.list, stems: stems.checkCachedStems(cached.list) },
+      })
+      return
+    }
+    try {
+      const list = await loadBoardData(type)
+      sendJson(res, 200, {
+        ok: true,
+        data: { type, list, stems: stems.checkCachedStems(list) },
       })
     } catch (err: any) {
-      sendJson(res, 503, { ok: false, message: err?.message ?? '热门榜获取失败' })
+      sendJson(res, 503, { ok: false, message: err?.message ?? '榜单获取失败' })
     }
     return
   }
@@ -715,6 +769,33 @@ const routeApi = async(req: http.IncomingMessage, res: http.ServerResponse, url:
   if (apiPath == '/api/queue/clear' && method == 'POST') {
     const result = session.clearQueue()
     sendJson(res, result.ok ? 200 : 429, result)
+    return
+  }
+
+  // 打乱待唱队列顺序（不影响正在演唱的歌曲）
+  if (apiPath == '/api/queue/shuffle' && method == 'POST') {
+    const result = session.shuffleQueue()
+    sendJson(res, result.ok ? 200 : 400, result)
+    return
+  }
+
+  // 一人一首开关：开启时每人最多同时点 1 首（等价于把每人限点设为 1）
+  if (apiPath == '/api/queue/one-per-member' && method == 'POST') {
+    let body: any
+    try {
+      body = await readBody(req)
+    } catch (err: any) {
+      sendJson(res, 400, { ok: false, message: err.message })
+      return
+    }
+    const enabled = body?.enabled === true
+    const limit = enabled ? 1 : 0
+    global.lx.event_app.update_config({ 'ktv.maxPerMember': limit })
+    sendJson(res, 200, {
+      ok: true,
+      message: enabled ? '已开启一人一首：每人最多同时点 1 首' : '已关闭一人一首',
+      data: { maxPerMember: limit },
+    })
     return
   }
 
@@ -1824,6 +1905,8 @@ export const startServer = async(port: string, bindLan: boolean): Promise<LX.Ktv
       screenApkSize: 0,
       screenApkAt: 0,
     }
+    // 服务启动后在后台预热榜单，避免首次点开榜单等待聚合
+    void warmBoards()
   }).catch((err: any) => {
     currentHttpPort = ''
     certInfo = null

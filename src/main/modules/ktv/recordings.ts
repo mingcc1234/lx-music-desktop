@@ -13,6 +13,8 @@ interface RecordingMeta {
   id: string
   name: string
   singer: string
+  // 点歌人昵称（用作录音文件名前缀）
+  requestedBy?: string
   source: string
   // 人声轨文件名（录音主文件）
   file: string
@@ -99,24 +101,58 @@ const enforceLimit = async() => {
   if (changed) writeIndex(list)
 }
 
+const sanitize = (text: unknown) => String(text ?? '')
+  .replace(/[\\/:*?"<>|\r\n\t]/g, '_')
+  .replace(/\s+/g, ' ')
+  .replace(/^[\s.]+|[\s.]+$/g, '')
+  .slice(0, 40)
+
+// 录音文件名：昵称-歌曲名-歌手
+const buildFileBaseName = (meta: { requestedBy?: string, name?: string, singer?: string }) => {
+  const parts = [meta.requestedBy, meta.name, meta.singer].map(sanitize).filter(Boolean)
+  return parts.join('-') || 'ktv-recording'
+}
+
+// 同名文件存在时追加序号，避免互相覆盖
+const makeUniqueFileName = (base: string, ext: string, list?: RecordingMeta[]) => {
+  const dir = getDir()
+  const used = new Set<string>()
+  for (const item of list ?? readIndex()) {
+    if (item.file) used.add(item.file)
+    if (item.accompanimentFile) used.add(item.accompanimentFile)
+  }
+  let fileName = `${base}${ext}`
+  let index = 2
+  while (used.has(fileName) || fs.existsSync(path.join(dir, fileName))) {
+    fileName = `${base} (${index})${ext}`
+    index++
+  }
+  return fileName
+}
+
 // 录音开始时先登记元信息，保证手机人声上传与电脑伴奏保存到达顺序任意都能归并到同一首
-export const begin = (id: string, musicInfo: LX.Music.MusicInfo): void => {
+export const begin = (id: string, musicInfo: LX.Music.MusicInfo, requestedBy?: string): void => {
   if (!id || !musicInfo) return
   ensureDir()
   const list = readIndex()
   const existed = list.find(item => item.id == id)
+  const nickname = String(requestedBy ?? '').trim()
   if (existed) {
     existed.musicInfo = musicInfo
     existed.name = musicInfo.name ?? '未命名'
     existed.singer = musicInfo.singer ?? ''
     existed.source = musicInfo.source ?? ''
+    if (nickname) existed.requestedBy = nickname
   } else {
+    const name = musicInfo.name ?? '未命名'
+    const singer = musicInfo.singer ?? ''
     list.push({
       id,
-      name: musicInfo.name ?? '未命名',
-      singer: musicInfo.singer ?? '',
+      name,
+      singer,
+      requestedBy: nickname,
       source: musicInfo.source ?? '',
-      file: `${id}.webm`,
+      file: makeUniqueFileName(buildFileBaseName({ requestedBy: nickname, name, singer }), '.webm', list),
       size: 0,
       duration: 0,
       createdAt: Date.now(),
@@ -140,7 +176,12 @@ export const savePart = async(
   const meta = list.find(item => item.id == id)
   if (!meta) return false
   const dir = ensureDir()
-  const fileName = part == 'voice' ? meta.file : (meta.accompanimentFile ?? `${id}.accomp.webm`)
+  let fileName = part == 'voice' ? meta.file : meta.accompanimentFile
+  if (!fileName) {
+    fileName = part == 'voice'
+      ? `${id}.webm`
+      : makeUniqueFileName(`${buildFileBaseName(meta)}-伴奏`, '.webm', list)
+  }
   try {
     await fsp.writeFile(path.join(dir, fileName), buffer)
   } catch (err) {
@@ -229,12 +270,10 @@ export const getFilePath = (id: string, part: RecordingPart = 'voice'): { file: 
   return { file, meta: found }
 }
 
-const sanitize = (text: string) => String(text ?? '').replace(/[\\/:*?"<>|]/g, '_').trim().slice(0, 60)
-
-// 下载到手机/浏览器时使用的文件名
+// 下载到手机/浏览器时使用的文件名（与录音文件名一致：昵称-歌曲名-歌手）
 export const getDownloadFileName = (id: string, part: RecordingPart = 'voice'): string => {
   const meta = readIndex().find(item => item.id == id)
-  const base = sanitize(meta ? [meta.name, meta.singer].filter(Boolean).join('-') : '') || 'ktv-recording'
+  const base = meta ? buildFileBaseName(meta) : 'ktv-recording'
   return `${base}${part == 'accompaniment' ? '-伴奏' : ''}.webm`
 }
 

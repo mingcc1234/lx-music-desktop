@@ -8,7 +8,7 @@ import { playMusicInfo, isPlay } from '@renderer/store/player/state'
 import { onKtvRequest, onKtvStem, sendKtvResponse, sendKtvEnded, sendKtvAction } from '@renderer/utils/ipc'
 import { startScoring, pushPitchFrame, finishScoring, isScoringActive } from './scoring'
 import { activateReadyKtvStems, checkStemReady, getCachedAudioUrl, handleKtvStemEvent, KTV_BACKGROUND_PRIORITY, ktvStems, prepareKtvStems, reportKtvStemProgress } from './stems'
-import { searchMusic, getHotSongs, loadCachedSongs } from './catalog'
+import { searchMusic, getHotSongs, getBoardSongs, loadCachedSongs } from './catalog'
 
 // 频谱下发档位数与频率（约 10Hz）
 const SPECTRUM_BINS = 48
@@ -17,6 +17,7 @@ interface RecordContext {
   recordId: string
   musicInfo: LX.Music.MusicInfo
   source: LX.Ktv.RecordingSource
+  requestedBy: string
 }
 let recordContext: RecordContext | null = null
 // 从大屏发声切回电脑时，主机重新接管播放需要跳到的进度（秒）
@@ -33,6 +34,8 @@ const handleRequest = async(request: LX.Ktv.BridgeRequest) => {
         return { ok: true, data: await searchMusic(String(request.params?.keyword ?? '').trim()) }
       case 'hot':
         return { ok: true, data: await getHotSongs() }
+      case 'board':
+        return { ok: true, data: await getBoardSongs(String(request.params?.type ?? 'hot') as LX.Ktv.BoardType) }
       case 'play': {
         const progress = Number(request.params?.progress)
         pendingStartSeek = Number.isFinite(progress) && progress > 1 ? progress : 0
@@ -100,8 +103,9 @@ const handleRequest = async(request: LX.Ktv.BridgeRequest) => {
         const recordId = typeof request.params?.recordId === 'string' ? request.params.recordId : ''
         const source: LX.Ktv.RecordingSource = request.params?.source == 'phone' ? 'phone' : 'desktop'
         const startAt = Number(request.params?.startAt)
+        const requestedBy = typeof request.params?.requestedBy == 'string' ? request.params.requestedBy : ''
         if (!musicInfo?.id || !recordId) return { ok: true, data: false }
-        recordContext = { recordId, musicInfo, source }
+        recordContext = { recordId, musicInfo, source, requestedBy }
         const ok = startKtvRecording({ source, startAt: Number.isFinite(startAt) ? startAt : 0 })
         if (!ok && recordContext?.recordId == recordId) recordContext = null
         return { ok: true, data: ok }
@@ -114,6 +118,7 @@ const handleRequest = async(request: LX.Ktv.BridgeRequest) => {
           void sendKtvAction('recordingSave', {
             recordId: context.recordId,
             musicInfo: context.musicInfo,
+            requestedBy: context.requestedBy,
             duration: result.duration,
             voiceBuffer: result.voiceBuffer,
             accompanimentBuffer: result.accompanimentBuffer,

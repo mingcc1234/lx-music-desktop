@@ -8,8 +8,26 @@ import { sendKtvAction } from '@renderer/utils/ipc'
 const SEARCH_LIMIT = 10
 const MAX_RESULT = 40
 const HOT_PER_SOURCE = 15
-// 每个音源挑「热歌」榜的优先级：精确热歌榜 > 含「热歌」> 综合榜 > 榜单首项
-const HOT_BOARD_KEYWORDS = ['热歌榜', '热歌', 'TOP500', '飙升榜']
+// 各榜单在每个音源里挑榜的关键词优先级：先精确匹配，再按顺序包含匹配
+const BOARD_RULES: Record<LX.Ktv.BoardType, { keywords: string[], fallbackFirst?: boolean }> = {
+  hot: { keywords: ['热歌榜', 'TOP500', '热歌', '飙升榜'], fallbackFirst: true },
+  ktv: { keywords: ['KTV唛榜', 'K歌金曲榜', 'KTV点唱榜', 'KTV榜', 'KTV', 'K歌', '点唱'] },
+  new: { keywords: ['新歌榜', '新歌'] },
+  rising: { keywords: ['飙升榜', '飙升'] },
+  douyin: { keywords: ['抖音热歌榜', '抖快榜', '抖音榜', '网络热歌榜', '抖音', '抖快', '网络热歌'] },
+}
+
+const pickBoard = (boardList: any[], rule: { keywords: string[], fallbackFirst?: boolean }) => {
+  for (const keyword of rule.keywords) {
+    const board = boardList.find(item => item.name === keyword)
+    if (board) return board
+  }
+  for (const keyword of rule.keywords) {
+    const board = boardList.find(item => item.name?.includes(keyword))
+    if (board) return board
+  }
+  return rule.fallbackFirst ? boardList[0] : null
+}
 
 export const searchMusic = async(keyword: string): Promise<LX.Music.MusicInfo[]> => {
   const sdk = music as any
@@ -27,8 +45,10 @@ export const searchMusic = async(keyword: string): Promise<LX.Music.MusicInfo[]>
   return deduplicationList(list).slice(0, MAX_RESULT)
 }
 
-// 热门榜：聚合各音源「热歌」榜首页，作为开唱时的兜底曲源
-export const getHotSongs = async(): Promise<LX.Music.MusicInfo[]> => {
+// 榜单点歌：按榜单类型聚合各音源对应榜单首页
+export const getBoardSongs = async(type: LX.Ktv.BoardType): Promise<LX.Music.MusicInfo[]> => {
+  const rule = BOARD_RULES[type]
+  if (!rule) return []
   const sdk = music as any
   const list: LX.Music.MusicInfo[] = []
   const tasks = sdk.sources.map(async({ id }: { id: string }) => {
@@ -38,9 +58,8 @@ export const getHotSongs = async(): Promise<LX.Music.MusicInfo[]> => {
       const boards = await leaderboard.getBoards()
       const boardList: any[] = boards?.list ?? []
       if (!boardList.length) return
-      let board = boardList.find(item => HOT_BOARD_KEYWORDS.some(keyword => item.name === keyword))
-      if (!board) board = boardList.find(item => HOT_BOARD_KEYWORDS.some(keyword => item.name?.includes(keyword)))
-      board ??= boardList[0]
+      const board = pickBoard(boardList, rule)
+      if (!board) return
       const result = await leaderboard.getList(board.bangid, 1)
       for (const item of (result?.list ?? []).slice(0, HOT_PER_SOURCE)) list.push(markRaw(toNewMusicInfo(item)))
     } catch {
@@ -50,6 +69,9 @@ export const getHotSongs = async(): Promise<LX.Music.MusicInfo[]> => {
   await Promise.all(tasks)
   return deduplicationList(list).slice(0, MAX_RESULT)
 }
+
+// 热门榜：聚合各音源「热歌」榜首页，作为开唱时的兜底曲源
+export const getHotSongs = async(): Promise<LX.Music.MusicInfo[]> => getBoardSongs('hot')
 
 let cachedSongsRevision = -1
 

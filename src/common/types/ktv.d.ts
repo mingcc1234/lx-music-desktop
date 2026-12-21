@@ -21,6 +21,8 @@ declare namespace LX {
 
     interface PlaybackState {
       status: LX.Player.Status['status']
+      // 播放状态提示（获取播放地址、加载/缓存中、缓冲、播放出错原因等）
+      statusText?: string
       progress: number
       duration: number
       revision: number
@@ -167,6 +169,8 @@ declare namespace LX {
       lastScore: ScoreResult | null
       // 实时播放进度时钟（供大屏/手机对齐播放）
       sync: PlaybackSync
+      // 每人最多可点歌数：0 表示不限制，1 即「一人一首」
+      maxPerMember: number
     }
 
     // 录音来源：手机麦克风本地录制 / 电脑麦克风
@@ -321,6 +325,7 @@ declare namespace LX {
     | Action<'diagnose'>
     | Action<'queueRemove', QueueAction>
     | Action<'queueTop', QueueAction>
+    | Action<'queueShuffle'>
     | Action<'queueClear'>
     | Action<'historyRemove', { historyId: string }>
     | Action<'historyClear'>
@@ -332,7 +337,7 @@ declare namespace LX {
     | Action<'pitch', { freq: number, rms: number }>
     | Action<'setPlaybackOwner', { owner: PlaybackOwner, clientId?: string }>
     | Action<'recording', { start: boolean, source?: RecordingSource, clientId?: string }>
-    | Action<'recordingSave', { recordId: string, musicInfo?: LX.Music.MusicInfo, duration: number, voiceBuffer?: ArrayBuffer, accompanimentBuffer?: ArrayBuffer }>
+    | Action<'recordingSave', { recordId: string, musicInfo?: LX.Music.MusicInfo, requestedBy?: string, duration: number, voiceBuffer?: ArrayBuffer, accompanimentBuffer?: ArrayBuffer }>
     | Action<'recordings'>
     | Action<'recordingsManage'>
     | Action<'recordingsOpenDir'>
@@ -403,9 +408,12 @@ declare namespace LX {
       counts: Record<string, number>
     }
 
+    // 点歌台榜单：热门 / K歌 / 新歌 / 飙升 / 抖音热歌
+    type BoardType = 'hot' | 'ktv' | 'new' | 'rising' | 'douyin'
+
     interface BridgeRequest {
       id: string
-      method: 'ping' | 'search' | 'play' | 'stop' | 'lyric' | 'precheck' | 'hot' | 'effect' | 'getUrl' | 'pic' | 'recordStart' | 'recordStop' | 'outputMute' | 'scoreSnapshot'
+      method: 'ping' | 'search' | 'play' | 'stop' | 'lyric' | 'precheck' | 'hot' | 'board' | 'effect' | 'getUrl' | 'pic' | 'recordStart' | 'recordStop' | 'outputMute' | 'scoreSnapshot'
       params?: any
     }
 

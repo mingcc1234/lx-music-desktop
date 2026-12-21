@@ -182,9 +182,17 @@ body::before {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   font-size: clamp(12px, 1.5vh, 16px);
   letter-spacing: 3px;
   color: var(--accent);
+}
+
+.now__state > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .wave {

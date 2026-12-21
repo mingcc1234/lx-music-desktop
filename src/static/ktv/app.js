@@ -52,10 +52,9 @@
     indexCounts: {},
     indexLetter: '',
     charFilter: 0,
-    // 热门榜
-    hotList: [],
-    hotLoaded: false,
-    hotLoading: false,
+    // 点歌台榜单：当前选中榜单与各榜单缓存（热门 / K歌 / 新歌 / 飙升 / 抖音热歌）
+    boardType: '',
+    boards: {},
     // 歌词字号档位与偏移（秒）
     lyric: { font: 1, offset: 0 },
     // 歌词页：当前歌曲歌词、渲染节点与高亮状态
@@ -188,7 +187,6 @@
 
     dom.tabSearch = $('tab-search')
     dom.tabLyrics = $('tab-lyrics')
-    dom.tabHot = $('tab-hot')
     dom.tabQueue = $('tab-queue')
     dom.tabHistory = $('tab-history')
     dom.tabFav = $('tab-fav')
@@ -216,18 +214,17 @@
     dom.lyricsView = $('lyrics-view')
     dom.lyricsList = $('lyrics-list')
     dom.lyricsEmpty = $('lyrics-empty')
-    dom.panelHot = $('panel-hot')
     dom.panelQueue = $('panel-queue')
     dom.panelHistory = $('panel-history')
     dom.panelFavorite = $('panel-favorite')
-    dom.hotList = $('hot')
-    dom.hotStatus = $('hot-status')
 
     dom.searchForm = $('search-form')
     dom.searchInput = $('search-input')
     dom.searchBtn = $('search-btn')
     dom.searchStatus = $('search-status')
     dom.searchIntro = $('search-intro')
+    dom.boardBar = $('board-bar')
+    dom.boardBtns = dom.boardBar ? Array.prototype.slice.call(dom.boardBar.querySelectorAll('[data-board]')) : []
     dom.quickKeywords = $('quick-keywords')
     dom.azBar = $('az-bar')
     dom.charFilter = $('char-filter')
@@ -235,6 +232,8 @@
 
     dom.queue = $('queue')
     dom.queueCount = $('queue-count')
+    dom.btnShuffleQueue = $('btn-shuffle-queue')
+    dom.btnOnePerMember = $('btn-one-per-member')
     dom.btnClearQueue = $('btn-clear-queue')
     dom.history = $('history')
     dom.historyCount = $('history-count')
@@ -466,7 +465,6 @@
       saveFavorites()
       renderFavorites()
       renderResults()
-      renderHot()
     }).catch(function () {})
   }
 
@@ -587,6 +585,7 @@
     dom.myNickname.textContent = app.nickname ? '我是 ' + app.nickname : '我是家人'
     refreshIndexCounts()
     syncFavoritesWithHost()
+    prefetchBoards()
   }
 
   // 首次进入时自动生成一个家人昵称并记住：固定网址无需输入昵称即可进入
@@ -991,7 +990,6 @@
             renderHistory()
             renderFavorites()
             renderResults()
-            renderHot()
             renderNowPlaying()
           }
         } else {
@@ -1022,6 +1020,10 @@
         break
       case 'notice':
         toast(message.data && message.data.text)
+        break
+      case 'maxPerMember':
+        if (app.snapshot) app.snapshot.maxPerMember = Number(message.data) || 0
+        renderQueue()
         break
     }
   }
@@ -2263,6 +2265,17 @@
     control('recording', { start: true, source: 'desktop', clientId: app.clientId })
   }
 
+  // 播放状态提示：优先展示播放器下发的加载/缓存/出错原因，避免只显示「准备中」让人误以为卡住
+  function getPlaybackStatusLabel(state, media, playing, paused) {
+    if (playing) return '演唱中'
+    var hint = state && typeof state.statusText === 'string' ? state.statusText.trim() : ''
+    if (state && state.status === 'error') return '播放失败' + (hint ? '：' + hint : '')
+    if (hint) return hint
+    if (paused) return '已暂停'
+    if (media) return '正在加载/缓存歌曲…'
+    return '等待点歌'
+  }
+
   function renderNowPlaying() {
     var state = getState()
     syncPending(state)
@@ -2274,6 +2287,7 @@
     var title = media ? (media.name || '未知歌曲') : '还没有人唱歌'
     var singer = media && media.singer ? media.singer : ''
     var requester = nowPlaying && nowPlaying.requestedBy ? nowPlaying.requestedBy + ' 点的' : ''
+    var statusLabel = getPlaybackStatusLabel(state, media, playing, paused)
     var meta
 
     if (media) {
@@ -2284,7 +2298,7 @@
     }
 
     renderPlayState(playing)
-    dom.heroState.textContent = playing ? '演唱中' : paused ? '已暂停' : media ? '准备中' : '等待点歌'
+    dom.heroState.textContent = statusLabel
     dom.heroSong.textContent = title
     dom.heroMeta.textContent = meta
     setCover(dom.heroCover, media, app.snapshot && app.snapshot.coverUrl)
@@ -2299,7 +2313,7 @@
 
     dom.miniTitle.textContent = title
     dom.miniSub.textContent = media
-      ? (playing ? '演唱中' : paused ? '已暂停' : '准备中') + (requester ? ' · ' + requester : '')
+      ? statusLabel + (requester ? ' · ' + requester : '')
       : '等待点歌'
     setCover(dom.miniCover, media, app.snapshot && app.snapshot.coverUrl)
 
@@ -2341,7 +2355,14 @@
     dom.queueCount.textContent = queue.length + ' 首'
     dom.queueBadge.textContent = String(queue.length)
     dom.queueBadge.hidden = !queue.length
+    dom.btnShuffleQueue.hidden = queue.length < 2
     dom.btnClearQueue.hidden = !queue.length
+    var onePerMember = Number(app.snapshot && app.snapshot.maxPerMember) === 1
+    if (dom.btnOnePerMember) {
+      dom.btnOnePerMember.classList.toggle('is-active', onePerMember)
+      dom.btnOnePerMember.setAttribute('aria-pressed', onePerMember ? 'true' : 'false')
+      dom.btnOnePerMember.textContent = onePerMember ? '一人一首 · 开' : '一人一首'
+    }
     if (app.lastQueueLength !== -1 && app.lastQueueLength !== queue.length) {
       dom.queueBadge.classList.remove('pop')
       void dom.queueBadge.offsetWidth
@@ -2545,6 +2566,7 @@
   function loadIndex(letter) {
     app.listMode = 'index'
     app.indexLetter = letter
+    clearBoardActive()
     dom.searchIntro.hidden = true
     dom.searchBtn.disabled = true
     var keys = azKeys()
@@ -2612,9 +2634,65 @@
     return row
   }
 
+  /* ---------- 榜单点歌（热门 / K歌 / 新歌 / 飙升 / 抖音热歌） ---------- */
+
+  var BOARD_META = {
+    hot: { label: '热门榜', loading: '正在整理各平台热歌…', empty: '热门榜暂时不可用，换个网络或稍后再试' },
+    ktv: { label: 'K歌榜', loading: '正在整理各平台K歌榜…', empty: 'K歌榜暂时不可用，换个网络或稍后再试' },
+    new: { label: '新歌榜', loading: '正在整理各平台新歌榜…', empty: '新歌榜暂时不可用，换个网络或稍后再试' },
+    rising: { label: '飙升榜', loading: '正在整理各平台飙升榜…', empty: '飙升榜暂时不可用，换个网络或稍后再试' },
+    douyin: { label: '抖音热歌', loading: '正在整理各平台抖音热歌…', empty: '抖音热歌暂时不可用，换个网络或稍后再试' },
+  }
+  var BOARD_TYPES = ['hot', 'ktv', 'new', 'rising', 'douyin']
+  var boardPrefetchRunning = false
+
+  function getBoard(type) {
+    if (!app.boards[type]) app.boards[type] = { list: [], loaded: false, loading: false }
+    return app.boards[type]
+  }
+
+  function clearBoardActive() {
+    app.boardType = ''
+    for (var i = 0; i < dom.boardBtns.length; i++) {
+      dom.boardBtns[i].classList.remove('is-active')
+      dom.boardBtns[i].setAttribute('aria-pressed', 'false')
+    }
+  }
+
+  function setBoardActive(type) {
+    app.boardType = type
+    for (var i = 0; i < dom.boardBtns.length; i++) {
+      var active = dom.boardBtns[i].dataset.board === type
+      dom.boardBtns[i].classList.toggle('is-active', active)
+      dom.boardBtns[i].setAttribute('aria-pressed', active ? 'true' : 'false')
+    }
+  }
+
+  function updateBoardStatus() {
+    var meta = BOARD_META[app.boardType]
+    var board = app.boards[app.boardType]
+    if (!meta || !board) return
+    dom.searchStatus.classList.remove('is-error')
+    if (board.loading) {
+      dom.searchStatus.textContent = meta.loading
+      return
+    }
+    if (!board.loaded) return
+    if (!board.list.length) {
+      dom.searchStatus.textContent = '暂时没取到' + meta.label + '，先用搜索找歌吧'
+      return
+    }
+    var count = board.list.filter(matchCharFilter).length
+    dom.searchStatus.textContent = '各平台' + meta.label + ' ' + count + ' 首，点右侧「点歌」'
+  }
+
   function renderResults() {
     dom.results.innerHTML = ''
-    var source = app.listMode === 'index' ? app.indexList : app.searchList
+    var source = app.listMode === 'index'
+      ? app.indexList
+      : app.listMode === 'chart'
+        ? (app.boards[app.boardType] && app.boards[app.boardType].list) || []
+        : app.searchList
     if (!source.length) return
     var list = source.filter(matchCharFilter)
     if (!list.length) {
@@ -2626,37 +2704,93 @@
     })
   }
 
-  function renderHot() {
-    dom.hotList.innerHTML = ''
-    app.hotList.forEach(function (musicInfo, index) {
-      dom.hotList.appendChild(songRow(musicInfo, index))
+  function resetCharFilter() {
+    if (!app.charFilter) return
+    app.charFilter = 0
+    var chips = dom.charFilter.querySelectorAll('.chip--filter')
+    for (var i = 0; i < chips.length; i++) chips[i].classList.toggle('is-active', Number(chips[i].dataset.chars) === 0)
+  }
+
+  function selectBoard(type) {
+    if (!BOARD_META[type]) return
+    app.listMode = 'chart'
+    setBoardActive(type)
+    clearAzActive()
+    resetCharFilter()
+    dom.searchIntro.hidden = true
+    var board = getBoard(type)
+    if (board.loaded && !board.loading) {
+      renderResults()
+      updateBoardStatus()
+      if (!board.list.length) dom.results.appendChild(emptyBlock('♪', BOARD_META[type].empty))
+      return
+    }
+    if (board.loading) {
+      dom.searchStatus.classList.remove('is-error')
+      dom.searchStatus.textContent = BOARD_META[type].loading
+      renderResults()
+      return
+    }
+    loadBoard(type)
+  }
+
+  function loadBoard(type) {
+    var meta = BOARD_META[type]
+    if (!meta) return Promise.resolve()
+    var board = getBoard(type)
+    if (board.loading) return Promise.resolve()
+    board.loading = true
+    if (app.listMode === 'chart' && app.boardType === type) {
+      dom.searchStatus.classList.remove('is-error')
+      dom.searchStatus.textContent = meta.loading
+      renderResults()
+    }
+    return api('/board?type=' + encodeURIComponent(type)).then(function (res) {
+      var list = Array.isArray(res) ? res : (res && res.list) || []
+      mergeStemReady(res && !Array.isArray(res) ? res.stems : null)
+      board.list = list || []
+      board.loaded = true
+      board.loading = false
+      if (app.listMode === 'chart' && app.boardType === type) {
+        renderResults()
+        updateBoardStatus()
+        if (board.list.length) refreshIndexCounts()
+        else dom.results.appendChild(emptyBlock('♪', meta.empty))
+      }
+    }).catch(function (err) {
+      board.loaded = false
+      board.loading = false
+      if (app.listMode === 'chart' && app.boardType === type) {
+        renderResults()
+        dom.searchStatus.textContent = err.message
+        dom.searchStatus.classList.add('is-error')
+        if (!board.list.length) dom.results.appendChild(emptyBlock('♪', meta.empty))
+      }
     })
   }
 
-  function loadHot() {
-    if (app.hotLoading) return
-    app.hotLoading = true
-    dom.hotStatus.classList.remove('is-error')
-    dom.hotStatus.textContent = '正在整理各平台热歌…'
-    api('/hot').then(function (res) {
-      var list = Array.isArray(res) ? res : (res && res.list) || []
-      mergeStemReady(res && !Array.isArray(res) ? res.stems : null)
-      app.hotList = list || []
-      app.hotLoaded = true
-      if (app.hotList.length) {
-        dom.hotStatus.textContent = '各平台热歌榜前排 ' + app.hotList.length + ' 首，点右侧「点歌」'
-        renderHot()
-        refreshIndexCounts()
-      } else {
-        dom.hotStatus.textContent = '暂时没取到热门榜，先用搜索找歌吧'
-        dom.hotList.appendChild(emptyBlock('🔥', '热门榜暂时不可用，换个网络或稍后再试'))
+  // 进房后在后台逐个预取全部榜单，点开哪个榜单都能直接显示
+  function prefetchBoards() {
+    if (boardPrefetchRunning || !app.token) return
+    boardPrefetchRunning = true
+    var index = 0
+    var next = function () {
+      if (!app.token) {
+        boardPrefetchRunning = false
+        return
       }
-    }).catch(function (err) {
-      dom.hotStatus.textContent = err.message
-      dom.hotStatus.classList.add('is-error')
-    }).finally(function () {
-      app.hotLoading = false
-    })
+      while (index < BOARD_TYPES.length) {
+        var type = BOARD_TYPES[index++]
+        var board = getBoard(type)
+        if (board.loaded || board.loading) continue
+        loadBoard(type).then(function () {
+          setTimeout(next, 150)
+        })
+        return
+      }
+      boardPrefetchRunning = false
+    }
+    setTimeout(next, 300)
   }
 
   // ---------- 手机音频采集：本地监听 + 手机麦克风录音（getUserMedia，本地 MediaRecorder） ----------
@@ -3206,7 +3340,6 @@
     var tabs = [
       { key: 'search', tab: dom.tabSearch, panel: dom.panelSearch },
       { key: 'lyrics', tab: dom.tabLyrics, panel: dom.panelLyrics },
-      { key: 'hot', tab: dom.tabHot, panel: dom.panelHot },
       { key: 'queue', tab: dom.tabQueue, panel: dom.panelQueue },
       { key: 'history', tab: dom.tabHistory, panel: dom.panelHistory },
       { key: 'favorite', tab: dom.tabFav, panel: dom.panelFavorite },
@@ -3217,7 +3350,6 @@
       entry.tab.classList.toggle('is-active', active)
       entry.panel.hidden = !active
     })
-    if (tab === 'hot' && !app.hotLoaded) loadHot()
     if (tab === 'record') {
       renderRecordControl()
       loadRecordings()
@@ -3237,6 +3369,7 @@
     if (!keyword) return
     app.listMode = 'search'
     clearAzActive()
+    clearBoardActive()
     dom.searchInput.value = keyword
     dom.searchStatus.textContent = '搜索中…'
     dom.searchStatus.classList.remove('is-error')
@@ -3344,7 +3477,6 @@
 
     dom.tabSearch.addEventListener('click', function () { setTab('search') })
     dom.tabLyrics.addEventListener('click', function () { setTab('lyrics') })
-    dom.tabHot.addEventListener('click', function () { setTab('hot') })
     dom.tabQueue.addEventListener('click', function () { setTab('queue') })
     dom.tabHistory.addEventListener('click', function () { setTab('history') })
     dom.tabFav.addEventListener('click', function () { setTab('favorite') })
@@ -3381,6 +3513,23 @@
       })
     }
 
+    if (dom.btnShuffleQueue) dom.btnShuffleQueue.addEventListener('click', function () {
+      var queue = (app.snapshot && app.snapshot.queue) || []
+      if (queue.length < 2) return
+      api('/queue/shuffle', { method: 'POST' })
+        .then(function (data) { toast((data && data.message) || '已打乱队列') })
+        .catch(function (err) { toast(err.message) })
+    })
+    if (dom.btnOnePerMember) dom.btnOnePerMember.addEventListener('click', function () {
+      var enabled = Number(app.snapshot && app.snapshot.maxPerMember) !== 1
+      api('/queue/one-per-member', { method: 'POST', body: { enabled: enabled } })
+        .then(function (data) {
+          if (app.snapshot) app.snapshot.maxPerMember = Number(data && data.maxPerMember) || (enabled ? 1 : 0)
+          renderQueue()
+          toast((data && data.message) || (enabled ? '已开启一人一首' : '已关闭一人一首'))
+        })
+        .catch(function (err) { toast(err.message) })
+    })
     dom.btnClearQueue.addEventListener('click', function () {
       var queue = (app.snapshot && app.snapshot.queue) || []
       if (!queue.length) return
@@ -3402,6 +3551,13 @@
       event.preventDefault()
       runSearch(dom.searchInput.value)
     })
+    if (dom.boardBar) {
+      dom.boardBar.addEventListener('click', function (event) {
+        var target = event.target
+        while (target && target !== dom.boardBar && !target.dataset.board) target = target.parentNode
+        if (target && target.dataset && target.dataset.board) selectBoard(target.dataset.board)
+      })
+    }
     dom.quickKeywords.addEventListener('click', function (event) {
       var target = event.target
       while (target && target !== dom.quickKeywords && !target.dataset.keyword) target = target.parentNode
@@ -3417,6 +3573,7 @@
       for (var i = 0; i < chips.length; i++) chips[i].classList.toggle('is-active', Number(chips[i].dataset.chars) === app.charFilter)
       renderResults()
       if (app.listMode === 'index') updateIndexStatus()
+      else if (app.listMode === 'chart') updateBoardStatus()
       else updateSearchStatus()
     })
 

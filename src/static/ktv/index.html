@@ -75,10 +75,9 @@
         </div>
       </section>
 
-      <nav class="tabs" role="tablist" aria-label="点歌、歌词、热门、队列、已唱与收藏">
+      <nav class="tabs" role="tablist" aria-label="点歌、歌词、队列、已唱、收藏与录音">
         <button id="tab-search" class="tab is-active" type="button" role="tab" data-tab="search">点歌</button>
         <button id="tab-lyrics" class="tab" type="button" role="tab" data-tab="lyrics">歌词</button>
-        <button id="tab-hot" class="tab" type="button" role="tab" data-tab="hot">热门</button>
         <button id="tab-queue" class="tab" type="button" role="tab" data-tab="queue">
           已点<em class="tab__badge" id="queue-badge">0</em>
         </button>
@@ -103,6 +102,14 @@
           />
           <button id="search-btn" class="search__submit" type="submit">搜索</button>
         </form>
+
+        <div class="boards" id="board-bar" role="group" aria-label="榜单点歌">
+          <button type="button" class="chip chip--board" data-board="hot" aria-pressed="false">热门榜</button>
+          <button type="button" class="chip chip--board" data-board="ktv" aria-pressed="false">K歌榜</button>
+          <button type="button" class="chip chip--board" data-board="new" aria-pressed="false">新歌榜</button>
+          <button type="button" class="chip chip--board" data-board="rising" aria-pressed="false">飙升榜</button>
+          <button type="button" class="chip chip--board" data-board="douyin" aria-pressed="false">抖音热歌</button>
+        </div>
 
         <div class="quick" id="quick-keywords">
           <button type="button" class="chip chip--quick" data-keyword="经典老歌">经典老歌</button>
@@ -129,7 +136,7 @@
               <path d="M5.5 11.5a6.5 6.5 0 0013 0M12 18v3M9 21h6" />
             </svg>
           </span>
-          <p class="empty__text">点歌台已准备好<br />搜索歌名或歌手，或点上面的热门标签</p>
+          <p class="empty__text">点歌台已准备好<br />搜索歌名或歌手，或点上面的榜单与热门标签</p>
         </div>
         <div id="results" class="list"></div>
       </section>
@@ -146,21 +153,17 @@
         <p class="list-hint">点击歌词行可跳转到对应进度；上下滑动可回看，松手约 4 秒后自动回到当前歌词。字号与偏移可在遥控面板调整。</p>
       </section>
 
-      <section id="panel-hot" class="panel" role="tabpanel" aria-label="热门榜" hidden>
-        <div class="list-head">
-          <span class="list-head__title">热门榜</span>
-          <span class="list-head__count" id="hot-count">各平台热歌</span>
-        </div>
-        <p class="list-hint" id="hot-status">各平台热歌榜前排，点右侧「点歌」</p>
-        <div id="hot" class="list"></div>
-      </section>
-
       <section id="panel-queue" class="panel" role="tabpanel" aria-label="已点队列" hidden>
         <div class="list-head">
           <span class="list-head__title">已点队列</span>
           <span class="list-head__count" id="queue-count">0 首</span>
+        </div>
+        <div class="queue-tools">
+          <button id="btn-shuffle-queue" class="chip chip--quick" type="button" hidden>打乱顺序</button>
+          <button id="btn-one-per-member" class="chip chip--toggle" type="button" aria-pressed="false">一人一首</button>
           <button id="btn-clear-queue" class="chip chip--danger" type="button" hidden>清空队列</button>
         </div>
+        <p class="list-hint">「打乱顺序」只调整待唱歌曲；开启「一人一首」后每人最多同时点 1 首，再点会提示替换自己最早点的歌。</p>
         <div id="queue" class="list"></div>
       </section>
 

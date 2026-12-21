@@ -4,7 +4,7 @@ import { sendPlayerStatus, onPlayerAction } from '@renderer/utils/ipc'
 
 import { loveList } from '@renderer/store/list/state'
 import { addListMusics, removeListMusics, checkListExistMusic } from '@renderer/store/list/action'
-import { playMusicInfo, musicInfo } from '@renderer/store/player/state'
+import { playMusicInfo, musicInfo, statusText } from '@renderer/store/player/state'
 import { throttle } from '@common/utils'
 import { pause, play, playNext, playPrev } from '@renderer/core/player'
 import { playProgress } from '@renderer/store/player/playProgress'
@@ -152,6 +152,9 @@ export default () => {
   })
   watch(() => appSetting['player.playbackRate'], rate => {
     sendPlayerStatus({ playbackRate: rate })
+  })
+  watch(() => statusText.value, text => {
+    sendPlayerStatus({ statusText: text || '' })
   })
 
   window.app_event.on('play', handlePlay)
