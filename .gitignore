@@ -64,6 +64,9 @@ typings/
 
 build
 
+# 本地打包工具缓存
+.cache
+
 dist
 
 publish/assets

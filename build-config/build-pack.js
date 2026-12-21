@@ -1,5 +1,11 @@
 /* eslint-disable no-template-curly-in-string */
 
+const path = require('path')
+
+// 打包所需工具（Electron 压缩包、NSIS、7zip 等）缓存到项目 .cache 目录，首次下载后后续打包直接复用，无需重新下载
+const cacheDir = path.join(__dirname, '../.cache')
+process.env.ELECTRON_BUILDER_CACHE ??= path.join(cacheDir, 'electron-builder')
+
 const builder = require('electron-builder')
 const beforePack = require('./build-before-pack')
 const afterPack = require('./build-after-pack')
@@ -13,6 +19,11 @@ const options = {
   productName: 'lx-music-desktop',
   beforePack,
   afterPack,
+  // 原生依赖均使用预编译产物（better-sqlite3 由 beforePack 替换，bufferutil/utf-8-validate 为 N-API 预编译包），无需 node-gyp 重编，避免构建机缺少 Python/VS 编译环境时失败
+  npmRebuild: false,
+  electronDownload: {
+    cache: path.join(cacheDir, 'electron'),
+  },
   protocols: {
     name: 'lx-music-protocol',
     schemes: [
@@ -303,11 +314,11 @@ const build = async(target, arch, packageType, publishType) => {
       dir: true,
       config: { ...options, files: [...options.files, ...ortFiles], ...winOptions, ...linuxOptions, ...macOptions },
     })
-    return
+    return []
   }
   const targetInfo = createTarget[target](arch, packageType)
   // Promise is returned
-  await builder.build({
+  const artifacts = await builder.build({
     ...targetInfo.buildOptions,
     publish: publishType ?? 'never',
     x64: arch == 'x64' || arch == 'x86_64',
@@ -316,12 +327,7 @@ const build = async(target, arch, packageType, publishType) => {
     armv7l: arch == 'armv7l',
     config: { ...options, files: [...options.files, ...ortFiles], ...targetInfo.options },
   })
-  // .then((result) => {
-  //   console.log(JSON.stringify(result))
-  // })
-  // .catch((error) => {
-  //   console.error(error)
-  // })
+  return (artifacts ?? []).filter(file => !file.endsWith('.blockmap'))
 }
 
 const params = {}
@@ -335,5 +341,25 @@ if (params.target == null) throw new Error('Missing target')
 if (params.target != 'dir' && params.arch == null) throw new Error('Missing arch')
 if (params.target != 'dir' && params.type == null) throw new Error('Missing type')
 
-console.log(params.target, params.arch, params.type, params.publish ?? '')
-build(params.target, params.arch, params.type, params.publish)
+const main = async() => {
+  console.log(params.target, params.arch, params.type, params.publish ?? '')
+  const outputs = []
+  if (params.target == 'dir') {
+    await build('dir')
+  }
+  else {
+    // type 支持用逗号分隔多个目标（如 setup,green），全部打包完成后统一输出产物路径
+    for (const type of params.type.split(',').map(t => t.trim()).filter(Boolean)) {
+      outputs.push(...await build(params.target, params.arch, type, params.publish))
+    }
+  }
+  if (outputs.length > 0) {
+    console.log('\n打包成功，输出文件：')
+    for (const file of outputs) console.log(`  ${file}`)
+  }
+}
+
+main().catch((error) => {
+  console.error(error)
+  process.exitCode = 1
+})
