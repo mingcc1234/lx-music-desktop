@@ -127,6 +127,12 @@ export const importUserApi = async(fileText: string) => {
 export const setUserApi = async(source: LX.UserApi.UserApiSetApiParams): Promise<void> => {
   return rendererInvoke<LX.UserApi.UserApiSetApiParams>(WIN_MAIN_RENDERER_EVENT_NAME.set_user_api, source)
 }
+export const loadUserApi = async(apiId: string): Promise<LX.UserApi.UserApiStatus> => {
+  return rendererInvoke<string, LX.UserApi.UserApiStatus>(WIN_MAIN_RENDERER_EVENT_NAME.load_user_api, apiId)
+}
+export const setUserApiEnabled = async(id: string, enable: boolean): Promise<LX.UserApi.UserApiInfo[]> => {
+  return rendererInvoke<LX.UserApi.UserApiSetEnabledParams, LX.UserApi.UserApiInfo[]>(WIN_MAIN_RENDERER_EVENT_NAME.user_api_set_enabled, { id, enable })
+}
 export const removeUserApi = async(ids: string[]) => {
   return rendererInvoke<string[], LX.UserApi.UserApiInfo[]>(WIN_MAIN_RENDERER_EVENT_NAME.remove_user_api, ids)
 }
@@ -148,8 +154,9 @@ export const onUserApiStatus = (listener: LX.IpcRendererEventListenerParams<LX.U
 export const getUserApiList = async() => {
   return rendererInvoke<LX.UserApi.UserApiInfo[]>(WIN_MAIN_RENDERER_EVENT_NAME.get_user_api_list)
 }
-export const sendUserApiRequest = async({ requestKey, data }: LX.UserApi.UserApiRequestParams): Promise<any> => {
-  return rendererInvoke(WIN_MAIN_RENDERER_EVENT_NAME.request_user_api, {
+export const sendUserApiRequest = async({ apiId, requestKey, data }: LX.UserApi.UserApiRequestParams): Promise<any> => {
+  return rendererInvoke<LX.UserApi.UserApiRequestParams>(WIN_MAIN_RENDERER_EVENT_NAME.request_user_api, {
+    apiId,
     requestKey,
     data,
   })

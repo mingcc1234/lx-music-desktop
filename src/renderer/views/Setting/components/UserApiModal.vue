@@ -9,10 +9,12 @@ material-modal(:show="modelValue" bg-close teleport="#view" @close="handleClose"
             | {{ api.name }}
             span(v-if="api.version") {{ /^\d/.test(api.version) ? `v${api.version}` : api.version }}
             span(v-if="api.author") {{ api.author }}
+            span(v-if="api.origin === 'bundled'") {{ $t('user_api__bundled') }}
           p {{ api.description }}
           div
-            base-checkbox(:id="`user_api_${api.id}`" v-model="api.allowShowUpdateAlert" :class="$style.checkbox" :label="$t('user_api__allow_show_update_alert')" @change="handleChangeAllowUpdateAlert(api, $event)")
-        base-btn(:class="$style.listBtn" outline :aria-label="$t('user_api__btn_remove')" @click.stop="handleRemove(index)")
+            base-checkbox(v-if="api.origin === 'bundled'" :id="`user_api_enabled_${api.id}`" :model-value="api.enabled !== false" :class="$style.checkbox" :label="$t('user_api__enabled')" @change="handleChangeEnabled(api, $event)")
+            base-checkbox(v-else :id="`user_api_${api.id}`" v-model="api.allowShowUpdateAlert" :class="$style.checkbox" :label="$t('user_api__allow_show_update_alert')" @change="handleChangeAllowUpdateAlert(api, $event)")
+        base-btn(v-if="api.origin !== 'bundled'" :class="$style.listBtn" outline :aria-label="$t('user_api__btn_remove')" @click.stop="handleRemove(index)")
           svg(v-once version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" viewBox="0 0 212.982 212.982" space="preserve")
             use(xlink:href="#icon-delete")
     div(v-else :class="$style.content")
@@ -30,7 +32,7 @@ material-modal(:show="modelValue" bg-close teleport="#view" @close="handleClose"
 </template>
 
 <script>
-import { importUserApi, removeUserApi, showSelectDialog, setAllowShowUserApiUpdateAlert } from '@renderer/utils/ipc'
+import { importUserApi, removeUserApi, showSelectDialog, setAllowShowUserApiUpdateAlert, setUserApiEnabled } from '@renderer/utils/ipc'
 import { readFile } from '@common/utils/nodejs'
 import { openUrl } from '@common/utils/electron'
 import apiSourceInfo from '@renderer/utils/musicSdk/api-source-info'
@@ -38,6 +40,7 @@ import { userApi } from '@renderer/store'
 import { appSetting, updateSetting } from '@renderer/store/setting'
 import { computed, ref } from '@common/utils/vueTools'
 import { dialog } from '@renderer/plugins/Dialog'
+import { pickFallbackApiId } from '@renderer/core/music/sourceRegistry'
 
 import UserApiOnlineImportModal from './UserApiOnlineImportModal.vue'
 
@@ -72,7 +75,7 @@ export default {
       })
     },
     handleImport() {
-      if (this.userApi.list.length > 20) {
+      if (this.userApi.list.filter(api => api.origin !== 'bundled').length >= 20) {
         this.$dialog({
           message: this.$t('user_api__max_tip'),
           confirmButtonText: this.$t('ok'),
@@ -114,6 +117,14 @@ export default {
     },
     handleChangeAllowUpdateAlert(api, enable) {
       void setAllowShowUserApiUpdateAlert(api.id, enable)
+    },
+    async handleChangeEnabled(api, enable) {
+      const list = await setUserApiEnabled(api.id, enable)
+      userApi.list = list
+      if (!enable && appSetting['common.apiSource'] == api.id) {
+        const fallbackId = pickFallbackApiId(api.id)
+        if (fallbackId) updateSetting({ 'common.apiSource': fallbackId })
+      }
     },
   },
 }

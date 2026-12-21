@@ -12,6 +12,8 @@ const defaultSetting: LX.AppSetting = {
   'common.startInFullscreen': false,
   'common.langId': null,
   'common.apiSource': 'temp',
+  'common.autoToggleSource': true,
+  'common.autoToggleSourceCrossPlatform': true,
   'common.sourceNameType': 'alias',
   'common.font': '',
   'common.isShowAnimation': true,

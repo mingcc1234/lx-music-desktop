@@ -65,6 +65,7 @@ const options = {
     './licenses',
     { from: './models', to: 'models', filter: ['*.onnx'] },
     { from: './resources/ktv-apk', to: 'ktv-apk' },
+    { from: './resources/music-source', to: 'music-source', filter: ['**/*', '!archive/**', '!archive'] },
   ],
   publish: [
     {

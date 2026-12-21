@@ -15,8 +15,8 @@ const mg = {
   leaderboard,
   hotSearch,
   comment,
-  getMusicUrl(songInfo, type) {
-    return apis('mg').getMusicUrl(songInfo, type)
+  getMusicUrl(songInfo, type, apiId) {
+    return apis('mg', apiId).getMusicUrl(songInfo, type)
   },
   getLyric(songInfo) {
     return lyric.getLyric(songInfo)

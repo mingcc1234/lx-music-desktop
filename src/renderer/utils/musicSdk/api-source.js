@@ -1,5 +1,6 @@
 import apiSourceInfo from './api-source-info'
-import { apiSource, userApi } from '@renderer/store'
+import { apiSource } from '@renderer/store'
+import { getSourceApis, isUserApiId } from '@renderer/core/music/sourceRegistry'
 // import api_temp_kw from './kw/api-temp'
 // // import api_test_bd from './bd/api-test'
 // import api_test_tx from './tx/api-test'
@@ -28,11 +29,12 @@ for (const api of apiSourceInfo) {
   }
 }
 
-const getAPI = source => apiList[`${apiSource.value}_api_${source}`]
+const getAPI = (source, apiId) => apiList[`${apiId}_api_${source}`]
 
-const apis = source => {
-  if (/^user_api/.test(apiSource.value)) return userApi.apis[source]
-  let api = getAPI(source)
+const apis = (source, apiId) => {
+  const targetApiId = apiId ?? apiSource.value
+  if (isUserApiId(targetApiId)) return getSourceApis(targetApiId, source)
+  let api = getAPI(source, targetApiId)
   if (api) return api
   throw new Error('Api is not found')
 }

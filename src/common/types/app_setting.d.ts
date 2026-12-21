@@ -34,6 +34,16 @@ declare global {
       'common.apiSource': string
 
       /**
+       * 取链失败时是否自动换源
+       */
+      'common.autoToggleSource': boolean
+
+      /**
+       * 同平台换源失败后是否允许跨平台自动换源
+       */
+      'common.autoToggleSourceCrossPlatform': boolean
+
+      /**
        * 音源名称类型，原名、别名
        */
       'common.sourceNameType': 'alias' | 'real'

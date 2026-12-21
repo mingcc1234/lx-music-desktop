@@ -11,7 +11,7 @@ declare namespace LX {
     }
 
     type UserApiSources = Record<LX.Source, UserApiSourceInfo>
-
+    type UserApiOrigin = 'bundled' | 'custom'
 
     interface UserApiInfoFull {
       id: string
@@ -23,6 +23,10 @@ declare namespace LX {
       homepage?: string
       version?: string
       sources?: UserApiSources
+      origin?: UserApiOrigin
+      bundledKey?: string
+      scriptHash?: string
+      enabled?: boolean
     }
 
     type UserApiInfo = Omit<UserApiInfoFull, 'script'>
@@ -31,6 +35,7 @@ declare namespace LX {
       status: boolean
       message?: string
       apiInfo?: UserApiInfo
+      apiId?: string
     }
 
     interface UserApiUpdateInfo {
@@ -41,6 +46,7 @@ declare namespace LX {
     }
 
     interface UserApiRequestParams {
+      apiId?: string
       requestKey: string
       data: any
     }
@@ -48,6 +54,11 @@ declare namespace LX {
     type UserApiSetApiParams = string
 
     interface UserApiSetAllowUpdateAlertParams {
+      id: string
+      enable: boolean
+    }
+
+    interface UserApiSetEnabledParams {
       id: string
       enable: boolean
     }

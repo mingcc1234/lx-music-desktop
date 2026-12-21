@@ -17,6 +17,7 @@ import { getMusicUrl, getPicPath, getLyricInfo } from '../music/index'
 import { getPreparedStems, getCachedAudioUrl } from '../ktv/stems'
 import { ktv } from '@renderer/store/ktv'
 import { filterList } from './utils'
+import { clearSongExcludedApis } from '../music/sourceSwitch'
 import { requestMsg } from '@renderer/utils/message'
 import { getRandom } from '@renderer/utils/index'
 import { addListMusics, removeListMusics } from '@renderer/store/list/action'
@@ -188,6 +189,7 @@ export const setMusicUrl = (musicInfo: LX.Music.MusicInfo | LX.Download.ListItem
   // if (appSetting['player.autoSkipOnError']) addLoadTimeout()
   if (!diffCurrentMusicInfo(musicInfo)) return
   if (cancelDelayRetry) cancelDelayRetry()
+  if (!isRefresh) clearSongExcludedApis(musicInfo.id)
   gettingUrlId = createGettingUrlId(musicInfo)
   // K歌伴唱/导唱且分轨已就绪：直接播放伴奏轨 + 人声轨，无需再取在线地址；原唱态仍用原曲
   const getStemsForPlayback = (info: LX.Music.MusicInfo | LX.Download.ListItem) => {

@@ -105,6 +105,8 @@ const modules = {
     import_user_api: 'import_user_api',
     remove_user_api: 'remove_user_api',
     set_user_api: 'set_user_api',
+    load_user_api: 'load_user_api',
+    user_api_set_enabled: 'user_api_set_enabled',
     get_user_api_list: 'get_user_api_list',
     request_user_api: 'request_user_api',
     request_user_api_cancel: 'request_user_api_cancel',

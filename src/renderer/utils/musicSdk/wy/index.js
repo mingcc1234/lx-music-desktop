@@ -15,8 +15,8 @@ const wy = {
   songList,
   hotSearch,
   comment,
-  getMusicUrl(songInfo, type) {
-    return apis('wy').getMusicUrl(songInfo, type)
+  getMusicUrl(songInfo, type, apiId) {
+    return apis('wy', apiId).getMusicUrl(songInfo, type)
   },
   getLyric(songInfo) {
     return getLyric(songInfo.songmid)

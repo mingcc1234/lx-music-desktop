@@ -3,6 +3,7 @@ import { useI18n } from '@renderer/plugins/i18n'
 import { musicInfo, playMusicInfo } from '@renderer/store/player/state'
 import { setStop, isEmpty } from '@renderer/plugins/player'
 import { playNext, setMusicUrl } from '@renderer/core/player'
+import { markSongPlaybackFailed } from '@renderer/core/music/sourceSwitch'
 import { setAllStatus } from '@renderer/store/player/action'
 import { appSetting } from '@renderer/store/setting'
 
@@ -29,7 +30,10 @@ export default () => {
         void playNext(true)
       } else {
         prevTimeoutId = musicInfo.id
-        if (playMusicInfo.musicInfo) setMusicUrl(playMusicInfo.musicInfo, true)
+        if (playMusicInfo.musicInfo) {
+          markSongPlaybackFailed(playMusicInfo.musicInfo.id)
+          setMusicUrl(playMusicInfo.musicInfo, true)
+        }
       }
     }, 25000)
   }
@@ -89,6 +93,7 @@ export default () => {
     if (playMusicInfo.musicInfo && errCode !== 1 && retryNum < 2) { // 若音频URL无效则尝试刷新2次URL
       // console.log(this.retryNum)
       retryNum++
+      markSongPlaybackFailed(playMusicInfo.musicInfo.id)
       setMusicUrl(playMusicInfo.musicInfo, true)
       setAllStatus(t('player__refresh_url'))
       return

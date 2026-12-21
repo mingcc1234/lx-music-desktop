@@ -1,8 +1,6 @@
-import { closeWindow } from './main'
-import { getUserApis, importApi as handleImportApi, removeApi as handleRemoveApi, setAllowShowUpdateAlert as saveAllowShowUpdateAlert } from './utils'
-import { loadApi, setAllowShowUpdateAlert as setRendererEventAllowShowUpdateAlert, init } from './rendererEvent/rendererEvent'
-
-let userApiId: string | null
+import { closeAllWindows } from './main'
+import { getUserApis, importApi as handleImportApi, removeApi as handleRemoveApi, setAllowShowUpdateAlert as saveAllowShowUpdateAlert, setApiEnabled as handleSetApiEnabled } from './utils'
+import { loadApi, removeRuntime, setRuntimeAllowShowUpdateAlert, setDefaultApiId, init } from './rendererEvent/rendererEvent'
 
 export const getApiList = getUserApis
 
@@ -13,28 +11,32 @@ export const importApi = async(script: string): Promise<LX.UserApi.ImportUserApi
   }
 }
 export const removeApi = async(ids: string[]): Promise<LX.UserApi.UserApiInfo[]> => {
-  if (userApiId && ids.includes(userApiId)) {
-    userApiId = null
-    await closeWindow()
-  }
   handleRemoveApi(ids)
+  const remainingIds = getUserApis().map(api => api.id)
+  const removedIds = ids.filter(id => !remainingIds.includes(id))
+  await removeRuntime(removedIds)
   return getUserApis()
 }
 
 export const setApi = async(id: string) => {
-  if (userApiId) {
-    userApiId = null
-    await closeWindow()
-  }
   const apiList = getUserApis()
   if (!apiList.some(a => a.id === id)) return
-  userApiId ||= id
+  setDefaultApiId(id)
   await loadApi(id)
+}
+
+export const loadUserApi = async(id: string): Promise<LX.UserApi.UserApiStatus> => {
+  return await loadApi(id)
+}
+
+export const setApiEnabled = (id: string, enable: boolean) => {
+  handleSetApiEnabled(id, enable)
+  return getUserApis()
 }
 
 export const setAllowShowUpdateAlert = (id: string, enable: boolean) => {
   saveAllowShowUpdateAlert(id, enable)
-  setRendererEventAllowShowUpdateAlert(id, enable)
+  setRuntimeAllowShowUpdateAlert(id, enable)
 }
 
 
@@ -44,6 +46,6 @@ export default () => {
   init()
 
   global.lx.event_app.on('main_window_close', () => {
-    void closeWindow()
+    void closeAllWindows()
   })
 }

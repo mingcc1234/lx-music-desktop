@@ -46,6 +46,10 @@ dd
           | {{ item.name }}
           span(v-if="item.desc" :class="$style.desc") {{ item.desc }}
           span(v-if="item.statusLabel" :class="$style.status") {{ item.statusLabel }}
+    .gap-top
+      base-checkbox(id="setting_auto_toggle_source" :model-value="appSetting['common.autoToggleSource']" :label="$t('setting__basic_auto_toggle_source')" @update:model-value="updateSetting({'common.autoToggleSource': $event})")
+    .gap-top
+      base-checkbox(id="setting_auto_toggle_source_cross" :disabled="!appSetting['common.autoToggleSource']" :model-value="appSetting['common.autoToggleSourceCrossPlatform']" :label="$t('setting__basic_auto_toggle_source_cross')" @update:model-value="updateSetting({'common.autoToggleSourceCrossPlatform': $event})")
     .p.gap-top
       base-btn.btn(min @click="isShowUserApiModal = true") {{ $t('setting__basic_source_user_api_btn') }}
 
@@ -270,11 +274,11 @@ export default {
           id: api.id,
           name: api.name,
           label: `${api.name}${api.id == appSetting['common.apiSource'] ? `[${getApiStatus()}]` : ''}`,
-          desc: [/^\d/.test(api.version) ? `v${api.version}` : api.version].filter(Boolean).join(', '),
+          desc: [api.origin === 'bundled' ? t('user_api__bundled') : '', [/^\d/.test(api.version) ? `v${api.version}` : api.version].filter(Boolean).join(', ')].filter(Boolean).join(', '),
           statusLabel: api.id == appSetting['common.apiSource'] ? `[${getApiStatus()}]` : '',
           status: api.status,
           message: api.message,
-          disabled: false,
+          disabled: api.enabled === false,
         })),
       ]
     })

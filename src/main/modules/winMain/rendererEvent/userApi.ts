@@ -5,6 +5,8 @@ import {
   importApi,
   removeApi,
   setApi,
+  setApiEnabled,
+  loadApi,
   getStatus,
   request,
   cancelRequest,
@@ -25,12 +27,20 @@ export default () => {
     await setApi(apiId)
   })
 
+  mainHandle<string, LX.UserApi.UserApiStatus>(WIN_MAIN_RENDERER_EVENT_NAME.load_user_api, async({ params: apiId }) => {
+    return await loadApi(apiId)
+  })
+
+  mainHandle<LX.UserApi.UserApiSetEnabledParams, LX.UserApi.UserApiInfo[]>(WIN_MAIN_RENDERER_EVENT_NAME.user_api_set_enabled, async({ params: { id, enable } }) => {
+    return setApiEnabled(id, enable)
+  })
+
   mainHandle<LX.UserApi.UserApiInfo[]>(WIN_MAIN_RENDERER_EVENT_NAME.get_user_api_list, async() => {
     return getApiList()
   })
 
-  mainHandle<LX.UserApi.UserApiStatus>(WIN_MAIN_RENDERER_EVENT_NAME.get_user_api_status, async() => {
-    return getStatus()
+  mainHandle<string | undefined, LX.UserApi.UserApiStatus>(WIN_MAIN_RENDERER_EVENT_NAME.get_user_api_status, async({ params: apiId }) => {
+    return getStatus(apiId)
   })
 
   mainHandle<LX.UserApi.UserApiSetAllowUpdateAlertParams>(WIN_MAIN_RENDERER_EVENT_NAME.user_api_set_allow_update_alert, async({ params: { id, enable } }) => {

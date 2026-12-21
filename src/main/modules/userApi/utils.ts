@@ -1,10 +1,14 @@
 import { userApis as defaultUserApis } from './config'
 import { STORE_NAMES } from '@common/constants'
 import getStore from '@main/utils/store'
+import { app } from 'electron'
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
 import zlib from 'node:zlib'
 
 let userApis: LX.UserApi.UserApiInfo[] | null
-let scripts = new Map<string, string>()
+const scripts = new Map<string, string>()
 
 const saveData = () => {
   getStore(STORE_NAMES.USER_API).set('userApis', userApis!.map(api => {
@@ -15,11 +19,148 @@ const saveData = () => {
   }))
 }
 
+const deflateScriptSync = (script: string): string => {
+  return 'gz_' + zlib.deflateSync(Buffer.from(script, 'utf8')).toString('base64')
+}
+
+const inflateScriptSync = (script: string): string => {
+  if (!script.startsWith('gz_')) return script
+  return zlib.inflateSync(Buffer.from(script.substring(3), 'base64')).toString('utf8')
+}
+
+const hashScript = (script: string): string => {
+  return crypto.createHash('sha256').update(script, 'utf8').digest('hex')
+}
+
+const getBundledSourceDir = (): string | null => {
+  const resourcesPath = (process as any).resourcesPath as string | undefined
+  const candidates: string[] = []
+  try {
+    if (resourcesPath) candidates.push(path.join(resourcesPath, 'music-source'))
+  } catch {}
+  try {
+    candidates.push(path.join(app.getAppPath(), 'resources', 'music-source'))
+  } catch {}
+  candidates.push(
+    path.join(process.cwd(), 'resources', 'music-source'),
+    path.join(__dirname, '..', 'resources', 'music-source'),
+    path.join(__dirname, '..', '..', 'resources', 'music-source'),
+  )
+  for (const dir of candidates) {
+    try {
+      if (fs.statSync(dir).isDirectory()) return dir
+    } catch {}
+  }
+  return null
+}
+
+interface BundledSource {
+  key: string
+  script: string
+  hash: string
+  info: ReturnType<typeof parseScriptInfo>
+}
+
+const readBundledSources = (): BundledSource[] => {
+  const dir = getBundledSourceDir()
+  if (!dir) return []
+  const list: BundledSource[] = []
+  let entries: fs.Dirent[]
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true })
+  } catch {
+    return []
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name === 'archive' || entry.name.startsWith('.')) continue
+    const file = path.join(dir, entry.name, 'latest.js')
+    let script: string
+    try {
+      script = fs.readFileSync(file, 'utf8')
+    } catch {
+      continue
+    }
+    try {
+      const info = parseScriptInfo(script)
+      list.push({
+        key: entry.name,
+        script,
+        hash: hashScript(script),
+        info,
+      })
+    } catch (err) {
+      console.warn(`load bundled api failed: ${entry.name}`, err)
+    }
+  }
+  return list.sort((a, b) => a.key.localeCompare(b.key))
+}
+
+const syncBundledApis = (infoFull: LX.UserApi.UserApiInfoFull[]): boolean => {
+  const bundled = readBundledSources()
+  if (!bundled.length) return false
+  let changed = false
+
+  // 已存在的自定义源按脚本内容去重，避免与内置源重复
+  const existingHashes = new Set<string>()
+  for (const api of infoFull) {
+    if (api.origin === 'bundled' || api.bundledKey) continue
+    if (api.scriptHash) {
+      existingHashes.add(api.scriptHash)
+      continue
+    }
+    if (!api.script) continue
+    try {
+      existingHashes.add(hashScript(inflateScriptSync(api.script)))
+    } catch {}
+  }
+
+  for (const item of bundled) {
+    const id = `bundled_${item.key}`
+    let existing = infoFull.find(api => api.id === id)
+    if (!existing && existingHashes.has(item.hash)) continue
+    if (existing) {
+      existing.origin = 'bundled'
+      existing.bundledKey = item.key
+      existing.allowShowUpdateAlert = false
+      existing.enabled ??= true
+      existing.name = item.info.name
+      existing.description = item.info.description
+      existing.author = item.info.author
+      existing.homepage = item.info.homepage
+      existing.version = item.info.version
+      if (existing.scriptHash !== item.hash || !existing.script) {
+        existing.scriptHash = item.hash
+        existing.script = deflateScriptSync(item.script)
+        delete existing.sources
+        changed = true
+      }
+    } else {
+      existing = {
+        id,
+        name: item.info.name,
+        description: item.info.description,
+        author: item.info.author,
+        homepage: item.info.homepage,
+        version: item.info.version,
+        allowShowUpdateAlert: false,
+        enabled: true,
+        origin: 'bundled',
+        bundledKey: item.key,
+        scriptHash: item.hash,
+        script: deflateScriptSync(item.script),
+      }
+      infoFull.push(existing)
+      changed = true
+    }
+  }
+  return changed
+}
+
 export const getUserApis = (): LX.UserApi.UserApiInfo[] => {
   if (userApis) return userApis
 
   const electronStore_userApi = getStore(STORE_NAMES.USER_API)
-  let infoFull = electronStore_userApi.get('userApis') as LX.UserApi.UserApiInfoFull[]
+  let infoFull = electronStore_userApi.get('userApis') as LX.UserApi.UserApiInfoFull[] | undefined
   let requiredUpdate = false
   if (infoFull) {
     for (let i = 0; i < infoFull.length; i++) {
@@ -37,13 +178,16 @@ export const getUserApis = (): LX.UserApi.UserApiInfo[] => {
       }
     }
   } else {
-    infoFull = defaultUserApis
-    electronStore_userApi.set('userApis', userApis)
+    infoFull = [...defaultUserApis]
+    requiredUpdate = true
   }
+  if (syncBundledApis(infoFull)) requiredUpdate = true
   userApis = infoFull.map(api => {
     if (api.allowShowUpdateAlert == null) api.allowShowUpdateAlert = false
+    if (api.enabled == null) api.enabled = true
+    if (api.origin == null) api.origin = 'custom'
     const { script, ...info } = api
-    scripts.set(api.id, script)
+    if (script) scripts.set(api.id, script)
     return info
   })
   if (requiredUpdate) saveData()
@@ -78,7 +222,7 @@ const matchInfo = (scriptInfo: string) => {
 
   return infos as Record<keyof typeof INFO_NAMES, string>
 }
-const parseScriptInfo = (script: string) => {
+function parseScriptInfo(script: string) {
   const result = /^\/\*[\S|\s]+?\*\//.exec(script)
   if (!result) throw new Error('无效的自定义源文件')
 
@@ -110,8 +254,12 @@ const inflateScript = async(script: string) => new Promise<string>((resolve, rej
 export const importApi = async(scriptRaw: string): Promise<LX.UserApi.UserApiInfo> => {
   let scriptInfo = parseScriptInfo(scriptRaw)
   const script = await deflateScript(scriptRaw)
+  const scriptHash = hashScript(scriptRaw)
   userApis ??= []
   for (const api of userApis) {
+    if (api.scriptHash === scriptHash) {
+      throw new Error(`导入失败，脚本内容与已有的源「${api.name}」相同`)
+    }
     const existingScript = scripts.get(api.id)
     if (existingScript === script) {
       throw new Error(`导入失败，脚本内容与已有的源「${api.name}」相同`)
@@ -121,6 +269,9 @@ export const importApi = async(scriptRaw: string): Promise<LX.UserApi.UserApiInf
     id: `user_api_${Math.random().toString().substring(2, 5)}_${Date.now()}`,
     ...scriptInfo,
     allowShowUpdateAlert: true,
+    enabled: true,
+    origin: 'custom' as const,
+    scriptHash,
   }
   userApis.push(apiInfo)
   scripts.set(apiInfo.id, script)
@@ -131,18 +282,25 @@ export const importApi = async(scriptRaw: string): Promise<LX.UserApi.UserApiInf
 export const removeApi = (ids: string[]) => {
   if (!userApis) return
   for (let index = userApis.length - 1; index > -1; index--) {
-    if (ids.includes(userApis[index].id)) {
-      scripts.delete(userApis[index].id)
-      userApis.splice(index, 1)
-      ids.splice(index, 1)
-    }
+    const api = userApis[index]
+    if (api.origin === 'bundled' || !ids.includes(api.id)) continue
+    scripts.delete(api.id)
+    userApis.splice(index, 1)
   }
+  saveData()
+}
+
+export const setApiEnabled = (id: string, enable: boolean) => {
+  const targetApi = userApis?.find(api => api.id == id)
+  if (!targetApi) return
+  targetApi.enabled = enable
   saveData()
 }
 
 export const setAllowShowUpdateAlert = (id: string, enable: boolean) => {
   const targetApi = userApis?.find(api => api.id == id)
   if (!targetApi) return
+  if (targetApi.origin === 'bundled') return
   targetApi.allowShowUpdateAlert = enable
   saveData()
 }
