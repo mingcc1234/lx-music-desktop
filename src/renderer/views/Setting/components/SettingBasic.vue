@@ -275,7 +275,11 @@ export default {
           name: api.name,
           label: `${api.name}${api.id == appSetting['common.apiSource'] ? `[${getApiStatus()}]` : ''}`,
           desc: [api.origin === 'bundled' ? t('user_api__bundled') : '', [/^\d/.test(api.version) ? `v${api.version}` : api.version].filter(Boolean).join(', ')].filter(Boolean).join(', '),
-          statusLabel: api.id == appSetting['common.apiSource'] ? `[${getApiStatus()}]` : '',
+          statusLabel: api.id == appSetting['common.apiSource']
+            ? `[${getApiStatus()}]`
+            : api.enabled === false && api.disabledReason
+              ? `[${t('user_api__auto_disabled', { reason: api.disabledReason })}]`
+              : '',
           status: api.status,
           message: api.message,
           disabled: api.enabled === false,

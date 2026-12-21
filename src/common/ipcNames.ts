@@ -107,6 +107,7 @@ const modules = {
     set_user_api: 'set_user_api',
     load_user_api: 'load_user_api',
     user_api_set_enabled: 'user_api_set_enabled',
+    user_api_report_check: 'user_api_report_check',
     get_user_api_list: 'get_user_api_list',
     request_user_api: 'request_user_api',
     request_user_api_cancel: 'request_user_api_cancel',

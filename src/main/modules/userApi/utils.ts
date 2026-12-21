@@ -1,5 +1,6 @@
 import { userApis as defaultUserApis } from './config'
 import { STORE_NAMES } from '@common/constants'
+import { log } from '@common/utils'
 import getStore from '@main/utils/store'
 import { app } from 'electron'
 import crypto from 'node:crypto'
@@ -294,7 +295,31 @@ export const setApiEnabled = (id: string, enable: boolean) => {
   const targetApi = userApis?.find(api => api.id == id)
   if (!targetApi) return
   targetApi.enabled = enable
+  // 用户手动切换开关后清除自检停用标记与原因
+  delete targetApi.autoDisabled
+  delete targetApi.disabledReason
   saveData()
+}
+
+// 记录启动自检结果：通过则启用并清除原因，失败则停用并写明原因
+export const reportApiCheck = (id: string, ok: boolean, reason?: string): LX.UserApi.UserApiInfo[] => {
+  const targetApi = userApis?.find(api => api.id == id)
+  if (!targetApi) return getUserApis()
+  if (ok) {
+    targetApi.enabled = true
+    delete targetApi.autoDisabled
+    delete targetApi.disabledReason
+  } else {
+    let message = (reason ?? '').trim()
+    if (!message) message = '获取歌曲失败'
+    targetApi.enabled = false
+    targetApi.autoDisabled = true
+    targetApi.disabledReason = message
+    console.warn(`[userApi] 音源「${targetApi.name}」未启动：${message}`)
+    log.warn(`[userApi] 音源「${targetApi.name}」未启动：${message}`)
+  }
+  saveData()
+  return getUserApis()
 }
 
 export const setAllowShowUpdateAlert = (id: string, enable: boolean) => {

@@ -771,6 +771,7 @@
   "user_api__btn_remove": "移除",
   "user_api__bundled": "內建",
   "user_api__enabled": "啟用該音源",
+  "user_api__auto_disabled": "未啟動：{reason}",
   "user_api__import_file": "選取自訂來源 API 腳本檔案",
   "user_api__init_failed_alert": "自訂來源 API「{name}」初始化失敗：",
   "user_api__max_tip": "最多只能同時存在 20 個 API 哦🤪\n想要繼續匯入的話，請先移除一些舊的 API 騰出位置吧",

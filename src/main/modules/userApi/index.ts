@@ -1,5 +1,5 @@
 import { closeAllWindows } from './main'
-import { getUserApis, importApi as handleImportApi, removeApi as handleRemoveApi, setAllowShowUpdateAlert as saveAllowShowUpdateAlert, setApiEnabled as handleSetApiEnabled } from './utils'
+import { getUserApis, importApi as handleImportApi, removeApi as handleRemoveApi, setAllowShowUpdateAlert as saveAllowShowUpdateAlert, setApiEnabled as handleSetApiEnabled, reportApiCheck as handleReportApiCheck } from './utils'
 import { loadApi, removeRuntime, setRuntimeAllowShowUpdateAlert, setDefaultApiId, init } from './rendererEvent/rendererEvent'
 
 export const getApiList = getUserApis
@@ -32,6 +32,10 @@ export const loadUserApi = async(id: string): Promise<LX.UserApi.UserApiStatus> 
 export const setApiEnabled = (id: string, enable: boolean) => {
   handleSetApiEnabled(id, enable)
   return getUserApis()
+}
+
+export const reportApiCheck = (id: string, ok: boolean, reason?: string) => {
+  return handleReportApiCheck(id, ok, reason)
 }
 
 export const setAllowShowUpdateAlert = (id: string, enable: boolean) => {

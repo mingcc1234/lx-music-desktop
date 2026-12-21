@@ -27,6 +27,9 @@ declare namespace LX {
       bundledKey?: string
       scriptHash?: string
       enabled?: boolean
+      // 启动自检失败被自动停用时的原因；autoDisabled 标记该停用来自自检而非用户手动关闭
+      autoDisabled?: boolean
+      disabledReason?: string
     }
 
     type UserApiInfo = Omit<UserApiInfoFull, 'script'>

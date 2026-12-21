@@ -11,6 +11,7 @@ material-modal(:show="modelValue" bg-close teleport="#view" @close="handleClose"
             span(v-if="api.author") {{ api.author }}
             span(v-if="api.origin === 'bundled'") {{ $t('user_api__bundled') }}
           p {{ api.description }}
+          p(v-if="api.enabled === false && api.disabledReason" :class="$style.disabledReason") {{ $t('user_api__auto_disabled', { reason: api.disabledReason }) }}
           div
             base-checkbox(v-if="api.origin === 'bundled'" :id="`user_api_enabled_${api.id}`" :model-value="api.enabled !== false" :class="$style.checkbox" :label="$t('user_api__enabled')" @change="handleChangeEnabled(api, $event)")
             base-checkbox(v-else :id="`user_api_${api.id}`" v-model="api.allowShowUpdateAlert" :class="$style.checkbox" :label="$t('user_api__allow_show_update_alert')" @change="handleChangeAllowUpdateAlert(api, $event)")
@@ -197,6 +198,10 @@ export default {
     color: var(--color-font-label);
     word-break: break-all;
   }
+}
+.disabledReason {
+  color: #e7aa36 !important;
+  font-size: 12px !important;
 }
 .noitem {
   height: 100px;

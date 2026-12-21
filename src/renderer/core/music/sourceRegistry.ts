@@ -143,7 +143,7 @@ export const syncSourceList = (list: LX.UserApi.UserApiInfo[]) => {
         loaded: false,
       }
     } else {
-      entry.info = api
+      entry.info = { ...api, sources: entry.info?.sources }
     }
   }
 }

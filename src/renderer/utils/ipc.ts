@@ -133,6 +133,9 @@ export const loadUserApi = async(apiId: string): Promise<LX.UserApi.UserApiStatu
 export const setUserApiEnabled = async(id: string, enable: boolean): Promise<LX.UserApi.UserApiInfo[]> => {
   return rendererInvoke<LX.UserApi.UserApiSetEnabledParams, LX.UserApi.UserApiInfo[]>(WIN_MAIN_RENDERER_EVENT_NAME.user_api_set_enabled, { id, enable })
 }
+export const reportUserApiCheck = async(id: string, ok: boolean, reason?: string): Promise<LX.UserApi.UserApiInfo[]> => {
+  return rendererInvoke<{ id: string, ok: boolean, reason?: string }, LX.UserApi.UserApiInfo[]>(WIN_MAIN_RENDERER_EVENT_NAME.user_api_report_check, { id, ok, reason })
+}
 export const removeUserApi = async(ids: string[]) => {
   return rendererInvoke<string[], LX.UserApi.UserApiInfo[]>(WIN_MAIN_RENDERER_EVENT_NAME.remove_user_api, ids)
 }

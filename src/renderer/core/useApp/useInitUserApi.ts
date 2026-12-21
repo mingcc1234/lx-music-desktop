@@ -7,6 +7,7 @@ import { appSetting, setApiSource } from '@renderer/store/setting'
 import { dialog } from '@renderer/plugins/Dialog'
 import { setUserApi } from '@renderer/core/apiSource'
 import { syncSourceList, handleSourceStatus, pickFallbackApiId } from '@renderer/core/music/sourceRegistry'
+import { checkAllSourcesOnStartup } from '@renderer/core/music/sourceHealth'
 
 export default () => {
   const t = useI18n()
@@ -54,9 +55,11 @@ export default () => {
       if (fallbackId && fallbackId !== currentId) {
         setApiSource(fallbackId)
         await setUserApi(fallbackId)
+        void checkAllSourcesOnStartup()
         return
       }
     }
     await setUserApi(currentId)
+    void checkAllSourcesOnStartup()
   }
 }

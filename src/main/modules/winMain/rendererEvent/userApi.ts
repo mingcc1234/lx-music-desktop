@@ -6,6 +6,7 @@ import {
   removeApi,
   setApi,
   setApiEnabled,
+  reportApiCheck,
   loadApi,
   getStatus,
   request,
@@ -33,6 +34,10 @@ export default () => {
 
   mainHandle<LX.UserApi.UserApiSetEnabledParams, LX.UserApi.UserApiInfo[]>(WIN_MAIN_RENDERER_EVENT_NAME.user_api_set_enabled, async({ params: { id, enable } }) => {
     return setApiEnabled(id, enable)
+  })
+
+  mainHandle<{ id: string, ok: boolean, reason?: string }, LX.UserApi.UserApiInfo[]>(WIN_MAIN_RENDERER_EVENT_NAME.user_api_report_check, async({ params: { id, ok, reason } }) => {
+    return reportApiCheck(id, ok, reason)
   })
 
   mainHandle<LX.UserApi.UserApiInfo[]>(WIN_MAIN_RENDERER_EVENT_NAME.get_user_api_list, async() => {
