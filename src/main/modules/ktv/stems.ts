@@ -515,7 +515,16 @@ const resetWorker = (reason?: Error) => {
   if (current) current.reject(reason ?? new Error('分轨 Worker 已停止'))
   const currentWorker = worker
   worker = null
-  if (currentWorker) {
+  if (!currentWorker) return
+  if (!current) {
+    void currentWorker.terminate().catch(() => {})
+    return
+  }
+  // 直接 terminate 正在执行 onnxruntime 原生推理的 Worker 线程会导致主进程崩溃，
+  // 改为通知 Worker 在推理分块间隙自行中止，待其结束任务后再安全终止
+  try {
+    currentWorker.postMessage({ type: 'cancel', id: current.id })
+  } catch {
     void currentWorker.terminate().catch(() => {})
   }
 }
@@ -524,6 +533,11 @@ const getWorker = () => {
   if (worker) return worker
   const created = new Worker(new URL('../../worker/stemSeparation', import.meta.url))
   created.on('message', (message: StemWorkerMessage) => {
+    if (worker != created) {
+      // 已取消并脱离管理的 Worker：收到非进度消息说明任务已停止，可以安全终止
+      if (message.type != 'progress') void created.terminate().catch(() => {})
+      return
+    }
     const active = workerJob
     if (!active || message.id != active.id) return
     if (message.type == 'progress') {
@@ -1056,7 +1070,9 @@ const processQueue = async() => {
       const result = await executeJob(job)
       job.resolve(result)
     } catch (err: any) {
-      sendStemEvent({ key: job.key, status: 'error', progress: 0, message: err?.message ?? '分轨处理失败' })
+      if (err?.message !== '分轨任务已取消') {
+        sendStemEvent({ key: job.key, status: 'error', progress: 0, message: err?.message ?? '分轨处理失败' })
+      }
       job.reject(err instanceof Error ? err : new Error(String(err)))
     } finally {
       activeJobs.delete(job.key)
@@ -1473,7 +1489,7 @@ export const reset = () => {
     promise.catch(() => {})
     activeJobs.delete(key)
   }
-  resetWorker()
+  resetWorker(new Error('分轨任务已取消'))
   // 下次使用时重新扫描缓存目录，兼容用户在资源管理器中手动增删文件
   cacheIndex.clear()
   cacheIndexLoaded = false

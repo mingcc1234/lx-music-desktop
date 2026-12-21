@@ -13,6 +13,7 @@ import {
   removePlayedList,
 } from '@renderer/store/player/action'
 import { appSetting } from '@renderer/store/setting'
+import { playProgress } from '@renderer/store/player/playProgress'
 import { getMusicUrl, getPicPath, getLyricInfo } from '../music/index'
 import { getPreparedStems, getCachedAudioUrl } from '../ktv/stems'
 import { ktv } from '@renderer/store/ktv'
@@ -271,8 +272,85 @@ const handleRestorePlay = async(restorePlayInfo: LX.Player.SavedPlayInfo) => {
 }
 
 
+// 听歌模式播放状态快照：进入 K歌模式前保存，切回听歌模式时恢复对应歌单与歌曲
+interface ListenPlaybackSnapshot {
+  listId: string | null
+  musicInfo: LX.Download.ListItem | LX.Music.MusicInfo
+  isTempPlay: boolean
+  playIndex: number
+  playerListId: string | null
+  playerPlayIndex: number
+  playedList: LX.Player.PlayMusicInfo[]
+  tempPlayList: LX.Player.PlayMusicInfo[]
+  time: number
+  maxTime: number
+  wasPlaying: boolean
+}
+let listenPlaybackSnapshot: ListenPlaybackSnapshot | null = null
+
+export const saveListenPlaybackSnapshot = () => {
+  if (listenPlaybackSnapshot) return
+  if (ktv.hostPlaying) return
+  const currentMusicInfo = playMusicInfo.musicInfo
+  if (!currentMusicInfo) return
+  listenPlaybackSnapshot = {
+    listId: playMusicInfo.listId,
+    musicInfo: currentMusicInfo,
+    isTempPlay: playMusicInfo.isTempPlay,
+    playIndex: playInfo.playIndex,
+    playerListId: playInfo.playerListId,
+    playerPlayIndex: playInfo.playerPlayIndex,
+    playedList: playedList.slice(),
+    tempPlayList: tempPlayList.slice(),
+    time: playProgress.nowPlayTime,
+    maxTime: playProgress.maxPlayTime,
+    wasPlaying: isPlay.value,
+  }
+}
+
+// 恢复听歌模式的歌单与歌曲（无快照时返回 false）
+export const restoreListenPlayback = (): boolean => {
+  const snapshot = listenPlaybackSnapshot
+  if (!snapshot) return false
+  listenPlaybackSnapshot = null
+  window.lx.restorePlayInfo = null
+
+  playedList.splice(0, playedList.length, ...snapshot.playedList)
+  tempPlayList.splice(0, tempPlayList.length, ...snapshot.tempPlayList)
+  playInfo.playerListId = snapshot.playerListId
+  playInfo.playerPlayIndex = snapshot.playerPlayIndex
+  setPlayMusicInfo(snapshot.listId, snapshot.musicInfo, snapshot.isTempPlay)
+  playInfo.playIndex = snapshot.playIndex
+  playInfo.playerListId = snapshot.playerListId
+  playInfo.playerPlayIndex = snapshot.playerPlayIndex
+
+  // 先停掉当前可能仍在播放的 K歌音频/分轨，再恢复听歌模式
+  setStop()
+  if (!snapshot.wasPlaying) {
+    // 恢复为暂停状态：复用启动恢复逻辑，只展示歌曲与进度，用户点播放时再加载音频
+    window.lx.restorePlayInfo = {
+      time: snapshot.time,
+      maxTime: snapshot.maxTime,
+      listId: snapshot.listId ?? '',
+      index: snapshot.playIndex,
+    }
+    handlePlay(false)
+  } else {
+    handlePlay(false)
+    const seekTime = appSetting['player.isSavePlayTime'] ? snapshot.time : 0
+    setImmediate(() => {
+      window.app_event.setProgress(seekTime, snapshot.maxTime)
+    })
+  }
+  // handlePlay 可能因随机模式改动已播放列表，这里还原为快照中的状态
+  playedList.splice(0, playedList.length, ...snapshot.playedList)
+  tempPlayList.splice(0, tempPlayList.length, ...snapshot.tempPlayList)
+  return true
+}
+
 // 处理音乐播放
 const handlePlay = (isKtv = false) => {
+  if (!isKtv) listenPlaybackSnapshot = null
   window.lx.isPlayedStop &&= false
   ktv.hostPlaying = isKtv
   sendPlayerStatus({ isKtv })
@@ -372,6 +450,8 @@ export const playList = (listId: string, index: number) => {
 export const playKtvMusic = (musicInfo: LX.Music.MusicInfo) => {
   window.lx.isPlayedStop = false
   window.lx.restorePlayInfo = null
+  // K歌接管播放器前保存听歌状态，方便切回听歌模式时恢复原歌单与歌曲
+  saveListenPlaybackSnapshot()
   clearPlayedList()
   clearTempPlayeList()
   setPlayListId(null)

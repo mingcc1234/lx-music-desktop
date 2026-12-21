@@ -2,6 +2,8 @@ import { watch } from '@common/utils/vueTools'
 import { appSetting } from '@renderer/store/setting'
 import { ktv } from '@renderer/store/ktv'
 import { sendKtvAction, onKtvStatus, onKtvAcmeProgress } from '@renderer/utils/ipc'
+import { stop, restoreListenPlayback } from '@renderer/core/player'
+import { setPlayMusicInfo } from '@renderer/store/player/action'
 
 export default () => {
   const applyStatus = (status: LX.Ktv.Status) => {
@@ -41,8 +43,16 @@ export default () => {
 
   watch(() => appSetting['ktv.enable'], enable => {
     if (!enable) {
+      const hadKtvPlayback = ktv.hostPlaying || !!ktv.session?.nowPlaying
       ktv.session = null
       ktv.hostPlaying = false
+      // 切回听歌模式：优先恢复进入 K歌模式前的听歌歌单与歌曲，恢复过程会停止当前 K歌播放
+      if (!restoreListenPlayback() && hadKtvPlayback) {
+        stop()
+        setTimeout(() => {
+          setPlayMusicInfo(null, null)
+        })
+      }
     }
     void handleEnable(enable, appSetting['ktv.port'], appSetting['ktv.bindLan'])
   })

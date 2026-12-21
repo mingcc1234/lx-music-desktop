@@ -6,6 +6,8 @@
  * 输入/输出张量形状为 [1, 4, 3072, 256]，通道顺序 [L_re, L_im, R_re, R_im]。
  */
 
+import { STEM_JOB_CANCELED_ERROR } from './types'
+
 export const STEM_SAMPLE_RATE = 44100
 const N_FFT = 6144
 const HOP = 1024
@@ -322,6 +324,7 @@ export const separateStereo = async(
   input: SeparationInput,
   runModel: ModelRunner,
   onProgress?: (progress: number) => void,
+  shouldCancel?: () => boolean,
 ): Promise<SeparationOutput> => {
   const frames = input.left.length
   if (!frames || input.right.length != frames) throw new Error('音频数据无效')
@@ -364,6 +367,7 @@ export const separateStereo = async(
   let chunkIndex = 0
   const maxChunks = Math.ceil(totalLen / STEP)
   for (let start = 0; start < totalLen; start += STEP) {
+    if (shouldCancel?.()) throw new Error(STEM_JOB_CANCELED_ERROR)
     const end = Math.min(start + CHUNK_SIZE, totalLen)
     const actual = end - start
     chunkLeft.fill(0)
@@ -380,6 +384,7 @@ export const separateStereo = async(
     inputTensor.fill(0)
     stftChunkToTensor(chunkLeft, chunkRight, CHUNK_SIZE, inputTensor)
     const outputTensor = await runModel(inputTensor)
+    if (shouldCancel?.()) throw new Error(STEM_JOB_CANCELED_ERROR)
     istftChunkFromTensor(outputTensor, outLeft, outRight)
 
     const window = makeChunkWindow(actual)

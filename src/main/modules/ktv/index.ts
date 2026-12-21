@@ -137,8 +137,15 @@ export default () => {
         return session.clearScore()
       case 'stemPrepare':
         return stems.prepare(params.data.musicInfo)
-      case 'stemRun':
-        return await stems.run(params.data)
+      case 'stemRun': {
+        try {
+          return await stems.run(params.data)
+        } catch (err: any) {
+          // 取消属于正常流程，返回结果而非抛错，避免 Electron 记录 IPC 处理错误
+          if (err?.message === '分轨任务已取消') return { status: 'canceled' }
+          throw err
+        }
+      }
       case 'stemCheck':
         return stems.checkCachedStems(params.data.musicInfos)
       case 'stemCancel':

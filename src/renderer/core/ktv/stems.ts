@@ -356,7 +356,7 @@ const doPrepare = async(
     await writePcmFile(pcmPath, audioBuffer)
     checkCanceled()
     setSongStatus(songId, { status: 'processing', progress: 0 })
-    const ready = await sendKtvAction<LX.Ktv.StemReadyResult, {
+    const ready = await sendKtvAction<LX.Ktv.StemRunResult, {
       musicInfo: LX.Music.MusicInfo
       key: string
       pcmPath: string
@@ -369,6 +369,7 @@ const doPrepare = async(
       frames,
       sampleRate: 44100,
     })
+    if (ready.status === 'canceled') throw new Error(CANCEL_ERROR)
     const info = toStemInfo(ready)
     setSongStatus(songId, { status: 'ready', progress: 1, message: '' })
     return info

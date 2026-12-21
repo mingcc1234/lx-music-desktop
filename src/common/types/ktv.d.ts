@@ -79,7 +79,12 @@ declare namespace LX {
       pcmPath: string
     }
 
+    interface StemRunCanceledResult {
+      status: 'canceled'
+    }
+
     type StemPrepareResult = StemReadyResult | StemNeedPcmResult
+    type StemRunResult = StemReadyResult | StemRunCanceledResult
 
     interface StemEvent {
       key: string
