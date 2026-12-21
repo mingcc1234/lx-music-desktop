@@ -819,7 +819,7 @@ export default {
       showTip(enabled ? '已开启一人一首：每人最多同时点 1 首' : '已关闭一人一首')
     }
     const queueAgain = (item) => {
-      void sendKtvAction('queueAdd', { musicInfo: item.musicInfo, requestedBy: item.requestedBy }).then(result => {
+      void sendKtvAction('queueAdd', { musicInfo: JSON.parse(JSON.stringify(item.musicInfo)), requestedBy: item.requestedBy }).then(result => {
         showTip(result?.message ?? '')
       })
     }
